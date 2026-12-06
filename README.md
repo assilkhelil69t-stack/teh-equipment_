@@ -32,3 +32,11 @@ npm run lint
 - `GEMINI_API_KEY` enables Gemini-powered recommendations.
 
 Do not commit credentials or production customer data. Configure and secure administrative access before deploying this app for real users.
+
+## Vercel
+
+`vercel.json` configures Vercel to run `npm ci`, build the Vite frontend with `npm run build`, and publish `dist`. The Vite build can render the static frontend, but Vercel does not run this project's Express server or provide persistent SQLite storage through this configuration. API-backed features such as catalog data, registration/login, quote submissions, admin operations, and Gemini recommendations require a separately deployed backend and persistent database.
+
+## GitHub Pages
+
+The `Deploy static site to GitHub Pages` workflow builds and publishes the Vite frontend when changes are pushed to `main` or `master`. In the GitHub repository, open **Settings → Pages** and set the build and deployment source to **GitHub Actions**. GitHub Pages only hosts the static frontend; Express API routes, SQLite storage, and Gemini server features require a separate backend host and database.
