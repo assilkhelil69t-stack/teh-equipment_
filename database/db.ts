@@ -1,116 +1,120 @@
 import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
-import path from 'path';
-import fs from 'fs';
-import { fileURLToPath } from 'url';
+import { Pool, type PoolClient } from 'pg';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Allow overriding database file location via environment variable for flexibility
-const DB_PATH = process.env.DB_PATH && process.env.DB_PATH.length > 0
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DB_PATH = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
   : path.join(__dirname, 'teh_database.db');
-const SCHEMA_PATH = path.join(__dirname, 'schema.sql');
+const SQLITE_SCHEMA_PATH = path.join(__dirname, 'schema.sql');
+const POSTGRES_SCHEMA_PATH = path.join(__dirname, 'schema.postgres.sql');
+const tableNames = ['users', 'categories', 'subcategories', 'products', 'offers', 'quotes'] as const;
+type TableName = (typeof tableNames)[number];
+type Row = Record<string, any>;
+
+let sqliteDatabase: Database.Database | null = null;
+let postgresPool: Pool | null = null;
 
 function isPasswordHash(password: string): boolean {
   return /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(password);
 }
 
-function hashLegacyPasswords(db: Database.Database): void {
-  const rows = db.prepare('SELECT id, password FROM users').all() as Array<{ id: number; password: string }>;
-  const updatePassword = db.prepare('UPDATE users SET password = ? WHERE id = ?');
-
-  const migrate = db.transaction(() => {
-    for (const row of rows) {
-      if (!isPasswordHash(row.password)) {
-        updatePassword.run(bcrypt.hashSync(row.password, 12), row.id);
-      }
-    }
-  });
-
-  migrate();
+function getSqliteDatabase(): Database.Database {
+  if (!sqliteDatabase) {
+    throw new Error('SQLite database has not been initialized.');
+  }
+  return sqliteDatabase;
 }
 
-// Initialize database
-export function initializeDatabase(): Database.Database {
+function getPostgresPool(): Pool {
+  if (!postgresPool) {
+    throw new Error('PostgreSQL database has not been initialized.');
+  }
+  return postgresPool;
+}
+
+function toPostgresPlaceholders(sql: string): string {
+  let index = 0;
+  return sql.replace(/\?/g, () => `$${++index}`);
+}
+
+async function queryRows<T extends Row = Row>(
+  sql: string,
+  parameters: unknown[] = [],
+  client?: PoolClient,
+): Promise<T[]> {
+  if (postgresPool) {
+    const result = await (client ?? postgresPool).query(toPostgresPlaceholders(sql), parameters);
+    return result.rows as T[];
+  }
+  return getSqliteDatabase().prepare(sql).all(...parameters) as T[];
+}
+
+async function queryOne<T extends Row = Row>(
+  sql: string,
+  parameters: unknown[] = [],
+  client?: PoolClient,
+): Promise<T | undefined> {
+  return (await queryRows<T>(sql, parameters, client))[0];
+}
+
+async function execute(
+  sql: string,
+  parameters: unknown[] = [],
+  client?: PoolClient,
+): Promise<number> {
+  if (postgresPool) {
+    const result = await (client ?? postgresPool).query(toPostgresPlaceholders(sql), parameters);
+    return result.rowCount ?? 0;
+  }
+  return getSqliteDatabase().prepare(sql).run(...parameters).changes;
+}
+
+async function hashLegacyPasswords(): Promise<void> {
+  const users = await queryRows<{ id: number; password: string }>('SELECT id, password FROM users');
+  for (const user of users) {
+    if (!isPasswordHash(user.password)) {
+      await execute('UPDATE users SET password = ? WHERE id = ?', [bcrypt.hashSync(user.password, 12), user.id]);
+    }
+  }
+}
+
+function initializeSqliteDatabase(): void {
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
   console.log('Database path:', DB_PATH);
   console.log('Database file exists:', fs.existsSync(DB_PATH));
+  sqliteDatabase = new Database(DB_PATH);
+  sqliteDatabase.pragma('foreign_keys = ON');
+  sqliteDatabase.pragma('journal_mode = WAL');
 
-  const db = new Database(DB_PATH);
-
-  // Enable foreign keys and WAL mode for better performance
-  db.pragma('foreign_keys = ON');
-  db.pragma('journal_mode = WAL');
-
-  // Check if database needs initialization
-  const tableExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='products'").get();
+  const database = sqliteDatabase;
+  const tableExists = database.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'products'",
+  ).get();
 
   if (!tableExists) {
-    console.log('Initializing database with schema...');
-    const schema = fs.readFileSync(SCHEMA_PATH, 'utf-8');
-    db.exec(schema);
-    console.log('Database initialized successfully');
+    database.exec(fs.readFileSync(SQLITE_SCHEMA_PATH, 'utf8'));
   } else {
-    console.log('Database already exists, checking schema...');
-
-    // Check if users table has phone column
-    const columns = db.prepare("PRAGMA table_info(users)").all() as any[];
-    const hasPhoneColumn = columns.some((col: any) => col.name === 'phone');
-
-    if (!hasPhoneColumn) {
-      console.log('Adding phone column to users table...');
-      try {
-        db.exec('ALTER TABLE users ADD COLUMN phone TEXT');
-        console.log('Phone column added successfully');
-      } catch (error) {
-        console.error('Error adding phone column:', error);
+    const addColumnIfMissing = (table: string, column: string, definition: string): void => {
+      const columns = database.pragma(`table_info(${table})`) as Array<{ name: string }>;
+      if (!columns.some((entry) => entry.name === column)) {
+        database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
       }
-    } else {
-      console.log('Phone column already exists');
-    }
+    };
 
-    const productCount = db.prepare('SELECT COUNT(*) as count FROM products').get() as any;
-    console.log('Current product count:', productCount.count);
+    addColumnIfMissing('users', 'phone', 'TEXT');
+    addColumnIfMissing('products', 'is_offer', 'INTEGER DEFAULT 0');
+    addColumnIfMissing('offers', 'image', 'TEXT');
 
-    // Check if products table has is_offer column
-    const productColumns = db.prepare("PRAGMA table_info(products)").all() as any[];
-    const hasIsOfferColumn = productColumns.some((col: any) => col.name === 'is_offer');
-
-    if (!hasIsOfferColumn) {
-      console.log('Adding is_offer column to products table...');
-      try {
-        db.exec('ALTER TABLE products ADD COLUMN is_offer INTEGER DEFAULT 0');
-        console.log('is_offer column added successfully');
-      } catch (error) {
-        console.error('Error adding is_offer column:', error);
-      }
-    } else {
-      console.log('is_offer column already exists');
-    }
-
-    // Check if offers table has image column
-    const offersColumns = db.prepare("PRAGMA table_info(offers)").all() as any[];
-    const hasImageColumn = offersColumns.some((col: any) => col.name === 'image');
-
-    if (!hasImageColumn) {
-      console.log('Adding image column to offers table...');
-      try {
-        db.exec('ALTER TABLE offers ADD COLUMN image TEXT');
-        console.log('image column added successfully');
-      } catch (error) {
-        console.error('Error adding image column:', error);
-      }
-    } else {
-      console.log('image column already exists');
-    }
-
-    // Check if quotes table exists, if not create it and seed sample data
-    const quotesTableExists = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='quotes'").get();
+    const quotesTableExists = database.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'quotes'",
+    ).get();
     if (!quotesTableExists) {
-      console.log('Creating quotes table...');
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS quotes (
+      database.exec(`
+        CREATE TABLE quotes (
           id TEXT PRIMARY KEY,
           company_name TEXT NOT NULL,
           contact_person TEXT DEFAULT '',
@@ -127,192 +131,311 @@ export function initializeDatabase(): Database.Database {
           specialist_notes TEXT DEFAULT ''
         )
       `);
-      console.log('Quotes table created successfully');
-      
-      // Seed sample quotes
-      const seedStmt = db.prepare(`
-        INSERT INTO quotes (id, company_name, contact_person, email, phone, project_type, timeline, notes, items, status, submitted_at, custom_engineering_support, estimated_pricing_range, specialist_notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      try {
-        seedStmt.run('RFQ-5892', 'Grand Arch Millwork', 'Marcus Alistair', 'm.alistair@grandarch.co', '+44 20 7946 0958', 'Fine Interior Carpentry', '2-4 Weeks', 'Requires ultra-fine brushless drills and low-vibration jigsaw systems for highly detailed oak cabinet installations.', JSON.stringify([{ productId: "teh-dd20", quantity: 6, productName: "ApexBrush 20V Cordless Brushless Drill Driver", productCode: "TE-DD20-PRO" }, { productId: "teh-js750", quantity: 4, productName: "VibeControl 750W Orbital Jig Saw", productCode: "TE-JS750-VIBE" }]), 'Formal Proposal Sent', new Date(Date.now() - 36 * 60 * 60 * 1000).toISOString(), 1, '4,500.00 - 5,600.00 TND', 'Verified inventory availability for both ApexBrush and VibeControl units. Recommended 4.0Ah battery packs for maximum run-time.');
-        seedStmt.run('RFQ-6120', 'Helios Climate Systems', 'Sarah Vance', 's.vance@heliosclimate.org', '+44 161 496 0234', 'Industrial HVAC Installation', 'Immediate', 'Urgent need for clean-air low-noise compressors and heavy-duty drilling units for commercial project near Edinburgh.', JSON.stringify([{ productId: "teh-ac50", quantity: 2, productName: "SilentForce 50L Oil-Free Air Compressor", productCode: "TE-AC50-SILENT" }, { productId: "teh-rh40", quantity: 3, productName: "Vulkan 1600W Heavy SDS-Max Rotary Hammer", productCode: "TE-RH40-MAX" }]), 'Under Technical Review', new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString(), 1, '9,800.00 - 12,100.00 TND', 'Our pneumatics team is reviewing the Clean Air Class-0 configuration for the SilentForce tank. Heavy Concrete routing tests pass.');
-        console.log('Sample quotes seeded successfully');
-      } catch (seedError) {
-        console.log('Sample quotes already exist or error seeding:', seedError);
-      }
-    } else {
-      console.log('Quotes table already exists');
     }
   }
 
-  db.exec('CREATE TABLE IF NOT EXISTS migration_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-  hashLegacyPasswords(db);
-
-  return db;
+  database.exec('CREATE TABLE IF NOT EXISTS migration_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
 }
 
-// Get database instance
-let dbInstance: Database.Database | null = null;
-
-export function getDatabase(): Database.Database {
-  if (!dbInstance) {
-    dbInstance = initializeDatabase();
+export async function initializeDatabase(poolOverride?: Pool): Promise<void> {
+  if (sqliteDatabase || postgresPool) {
+    return;
   }
-  return dbInstance;
+
+  if (poolOverride) {
+    postgresPool = poolOverride;
+  } else {
+    const databaseUrl = process.env.DATABASE_URL?.trim();
+    if (!databaseUrl) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('DATABASE_URL must be configured for production; refusing to use ephemeral local SQLite storage.');
+      }
+      initializeSqliteDatabase();
+      await hashLegacyPasswords();
+      return;
+    }
+
+    const parsedUrl = new URL(databaseUrl);
+    if (!['postgres:', 'postgresql:'].includes(parsedUrl.protocol)) {
+      throw new Error('DATABASE_URL must use PostgreSQL.');
+    }
+    const sslMode = parsedUrl.searchParams.get('sslmode')?.toLowerCase();
+    if (!sslMode) {
+      parsedUrl.searchParams.set('sslmode', 'require');
+    } else if (!['require', 'verify-ca', 'verify-full'].includes(sslMode)) {
+      throw new Error('DATABASE_URL must require TLS.');
+    }
+
+    postgresPool = new Pool({
+      connectionString: parsedUrl.toString(),
+      max: 4,
+      idleTimeoutMillis: 10000,
+      connectionTimeoutMillis: 15000,
+    });
+  }
+
+  await getPostgresPool().query(fs.readFileSync(POSTGRES_SCHEMA_PATH, 'utf8'));
+  await hashLegacyPasswords();
+  console.log('Connected to PostgreSQL database.');
 }
 
-export function closeDatabase(): void {
-  dbInstance?.close();
-  dbInstance = null;
+export async function closeDatabase(): Promise<void> {
+  if (postgresPool) {
+    await postgresPool.end();
+    postgresPool = null;
+  }
+  if (sqliteDatabase) {
+    sqliteDatabase.close();
+    sqliteDatabase = null;
+  }
 }
 
-export function importDatabaseFromPath(sourcePath: string): Record<string, number> {
-  const db = getDatabase();
+interface SourceTable {
+  name: TableName;
+  columns: string[];
+  rows: Row[];
+}
+
+function loadSourceTables(sourcePath: string): { source: Database.Database; tables: SourceTable[] } {
   const source = new Database(sourcePath, { readonly: true, fileMustExist: true });
-  const tableNames = ['users', 'categories', 'subcategories', 'products', 'offers', 'quotes'];
+  try {
+    const sourceNames = new Set(
+      (source.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
+        .map((table) => table.name),
+    );
+    const missingTables = tableNames.filter((table) => !sourceNames.has(table));
+    if (missingTables.length > 0) {
+      throw new Error(`Database backup is missing required tables: ${missingTables.join(', ')}`);
+    }
+
+    const tables = tableNames.map((name) => {
+      const columns = (source.pragma(`table_info(${name})`) as Array<{ name: string }>).map((column) => column.name);
+      const rows = source.prepare(`SELECT * FROM "${name}"`).all() as Row[];
+      return { name, columns, rows };
+    });
+    return { source, tables };
+  } catch (error) {
+    source.close();
+    throw error;
+  }
+}
+
+function hashImportedUser(row: Row): Row {
+  if (typeof row.password === 'string' && !isPasswordHash(row.password)) {
+    return { ...row, password: bcrypt.hashSync(row.password, 12) };
+  }
+  return row;
+}
+
+async function importTablesToPostgres(tables: SourceTable[]): Promise<Record<string, number>> {
+  const pool = getPostgresPool();
+  const client = await pool.connect();
+  const importedCounts: Record<string, number> = {};
 
   try {
+    await client.query('BEGIN');
+    for (const table of tableNames) {
+      const result = await client.query(`SELECT COUNT(*) AS count FROM "${table}"`);
+      if (Number(result.rows[0].count) > 0) {
+        throw new Error('Remote database is not empty; refusing to overwrite existing records.');
+      }
+    }
+
+    await client.query(`
+      DELETE FROM offers;
+      DELETE FROM products;
+      DELETE FROM subcategories;
+      DELETE FROM categories;
+      DELETE FROM users;
+      DELETE FROM quotes;
+    `);
+
+    for (const sourceTable of tables) {
+      const columnResult = await client.query(
+        'SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position',
+        [sourceTable.name],
+      );
+      const targetColumns = new Set(columnResult.rows.map((column: { column_name: string }) => column.column_name));
+      const columns = sourceTable.columns.filter((column) => targetColumns.has(column));
+      if (columns.length === 0) {
+        throw new Error(`Database backup has no compatible columns for ${sourceTable.name}`);
+      }
+
+      const quotedColumns = columns.map((column) => `"${column}"`).join(', ');
+      for (let offset = 0; offset < sourceTable.rows.length; offset += 100) {
+        const batch = sourceTable.rows.slice(offset, offset + 100).map((row) =>
+          sourceTable.name === 'users' ? hashImportedUser(row) : row,
+        );
+        if (batch.length === 0) {
+          continue;
+        }
+
+        const parameters: unknown[] = [];
+        const values = batch.map((row, rowIndex) => {
+          const placeholders = columns.map((column, columnIndex) => {
+            parameters.push(row[column] ?? null);
+            return `$${rowIndex * columns.length + columnIndex + 1}`;
+          });
+          return `(${placeholders.join(', ')})`;
+        });
+        await client.query(
+          `INSERT INTO "${sourceTable.name}" (${quotedColumns}) VALUES ${values.join(', ')}`,
+          parameters,
+        );
+      }
+      importedCounts[sourceTable.name] = sourceTable.rows.length;
+    }
+
+    for (const table of ['users', 'categories', 'subcategories', 'offers']) {
+      await client.query(
+        `SELECT setval(pg_get_serial_sequence('${table}', 'id'), COALESCE(MAX(id), 1), COUNT(*) > 0) FROM "${table}"`,
+      );
+    }
+    await client.query(
+      "INSERT INTO migration_metadata (key, value) VALUES ('database_imported_at', $1)",
+      [new Date().toISOString()],
+    );
+    await client.query('COMMIT');
+    return importedCounts;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function importDatabaseFromPath(sourcePath: string): Promise<Record<string, number>> {
+  const { source, tables } = loadSourceTables(sourcePath);
+  try {
+    if (postgresPool) {
+      return await importTablesToPostgres(tables);
+    }
+
+    const database = getSqliteDatabase();
     const alreadyPopulated = tableNames.some((table) =>
-      (db.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get() as { count: number }).count > 0,
+      Number((database.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get() as { count: number }).count) > 0,
     );
     if (alreadyPopulated) {
       throw new Error('Remote database is not empty; refusing to overwrite existing records.');
     }
 
-    const sourceTables = new Set(
-      (source.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
-        .map((table) => table.name),
+    const targetColumns = new Map(
+      tableNames.map((table) => [
+        table,
+        new Set((database.pragma(`table_info(${table})`) as Array<{ name: string }>).map((column) => column.name)),
+      ]),
     );
-    const missingTables = tableNames.filter((table) => !sourceTables.has(table));
-    if (missingTables.length > 0) {
-      throw new Error(`Database backup is missing required tables: ${missingTables.join(', ')}`);
-    }
+    const importedCounts: Record<string, number> = {};
+    const importTables = database.transaction(() => {
+      database.exec(`
+        DELETE FROM offers;
+        DELETE FROM products;
+        DELETE FROM subcategories;
+        DELETE FROM categories;
+        DELETE FROM users;
+        DELETE FROM quotes;
+      `);
 
-    db.prepare('ATTACH DATABASE ? AS import_source').run(sourcePath);
-    try {
-      const importedCounts: Record<string, number> = {};
-      const importTables = db.transaction(() => {
-        db.exec(`
-          DELETE FROM offers;
-          DELETE FROM products;
-          DELETE FROM subcategories;
-          DELETE FROM categories;
-          DELETE FROM users;
-          DELETE FROM quotes;
-        `);
-
-        for (const table of ['categories', 'users', 'subcategories', 'products', 'offers', 'quotes']) {
-          const sourceColumns = new Set(
-            (source.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>)
-              .map((column) => column.name),
-          );
-          const targetColumns = (db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>)
-            .map((column) => column.name)
-            .filter((name) => sourceColumns.has(name));
-
-          if (targetColumns.length === 0) {
-            throw new Error(`Database backup has no compatible columns for ${table}`);
-          }
-
-          const columns = targetColumns.map((column) => `"${column}"`).join(', ');
-          db.exec(`INSERT INTO main."${table}" (${columns}) SELECT ${columns} FROM import_source."${table}"`);
-          importedCounts[table] = (db.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get() as { count: number }).count;
+      for (const table of tables) {
+        const columns = table.columns.filter((column) => targetColumns.get(table.name)?.has(column));
+        if (columns.length === 0) {
+          throw new Error(`Database backup has no compatible columns for ${table.name}`);
         }
+        const names = columns.map((column) => `"${column}"`).join(', ');
+        const placeholders = columns.map(() => '?').join(', ');
+        const insert = database.prepare(`INSERT INTO "${table.name}" (${names}) VALUES (${placeholders})`);
 
-        hashLegacyPasswords(db);
-        db.prepare("INSERT INTO migration_metadata (key, value) VALUES ('database_imported_at', ?)").run(new Date().toISOString());
-      });
+        for (const row of table.rows) {
+          const values = columns.map((column) =>
+            table.name === 'users' && column === 'password'
+              ? hashImportedUser(row).password
+              : row[column] ?? null,
+          );
+          insert.run(...values);
+        }
+        importedCounts[table.name] = table.rows.length;
+      }
 
-      importTables();
-      return importedCounts;
-    } finally {
-      db.prepare('DETACH DATABASE import_source').run();
-    }
+      database.prepare(
+        "INSERT INTO migration_metadata (key, value) VALUES ('database_imported_at', ?)",
+      ).run(new Date().toISOString());
+    });
+
+    importTables();
+    return importedCounts;
   } finally {
     source.close();
   }
 }
 
-export function hasDatabaseBeenImported(): boolean {
-  const db = getDatabase();
-  return Boolean(db.prepare("SELECT 1 FROM migration_metadata WHERE key = 'database_imported_at'").get());
+export async function hasDatabaseBeenImported(): Promise<boolean> {
+  return Boolean(await queryOne("SELECT 1 FROM migration_metadata WHERE key = 'database_imported_at'"));
 }
 
-// Product operations
-export function getAllProducts(): any[] {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM products ORDER BY created_at DESC');
-  return stmt.all();
+export async function getAllProducts(): Promise<any[]> {
+  return queryRows('SELECT * FROM products ORDER BY created_at DESC');
 }
 
-export function getProductById(id: string): any | undefined {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM products WHERE id = ?');
-  return stmt.get(id);
+export async function getProductById(id: string): Promise<any | undefined> {
+  return queryOne('SELECT * FROM products WHERE id = ?', [id]);
 }
 
-export function getProductsByCategory(category: string): any[] {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM products WHERE category = ? ORDER BY created_at DESC');
-  return stmt.all(category);
+export async function getProductsByCategory(category: string): Promise<any[]> {
+  return queryRows('SELECT * FROM products WHERE category = ? ORDER BY created_at DESC', [category]);
 }
 
-export function getProductsByPriceRange(minPrice: number, maxPrice: number): any[] {
-  const db = getDatabase();
-  const stmt = db.prepare(`
-    SELECT * FROM products 
-    WHERE CAST(REPLACE(price, '£', '') AS REAL) BETWEEN ? AND ?
-    ORDER BY CAST(REPLACE(price, '£', '') AS REAL) ASC
-  `);
-  return stmt.all(minPrice, maxPrice);
+export async function getProductsByPriceRange(minPrice: number, maxPrice: number): Promise<any[]> {
+  return queryRows(`
+    SELECT * FROM products
+    WHERE CAST(REPLACE(price, '£', '') AS DOUBLE PRECISION) BETWEEN ? AND ?
+    ORDER BY CAST(REPLACE(price, '£', '') AS DOUBLE PRECISION) ASC
+  `, [minPrice, maxPrice]);
 }
 
-export function getFilteredProducts(category?: string, minPrice?: number, maxPrice?: number, searchTerm?: string): any[] {
-  const db = getDatabase();
-  
+export async function getFilteredProducts(
+  category?: string,
+  minPrice?: number,
+  maxPrice?: number,
+  searchTerm?: string,
+): Promise<any[]> {
   let query = 'SELECT * FROM products WHERE 1=1';
-  const params: any[] = [];
-  
+  const parameters: unknown[] = [];
+
   if (category && category !== 'All') {
     query += ' AND category = ?';
-    params.push(category);
+    parameters.push(category);
   }
-  
+
   if (minPrice !== undefined && maxPrice !== undefined) {
-    query += ' AND CAST(REPLACE(price, "£", "") AS REAL) BETWEEN ? AND ?';
-    params.push(minPrice, maxPrice);
+    query += " AND CAST(REPLACE(price, '£', '') AS DOUBLE PRECISION) BETWEEN ? AND ?";
+    parameters.push(minPrice, maxPrice);
   }
-  
+
   if (searchTerm) {
     query += ' AND (name LIKE ? OR code LIKE ? OR description LIKE ?)';
-    const searchPattern = `%${searchTerm}%`;
-    params.push(searchPattern, searchPattern, searchPattern);
+    const pattern = `%${searchTerm}%`;
+    parameters.push(pattern, pattern, pattern);
   }
-  
+
   query += ' ORDER BY created_at DESC';
-  
-  const stmt = db.prepare(query);
-  return stmt.all(...params);
+  return queryRows(query, parameters);
 }
 
-export function createProduct(product: any): boolean {
-  const db = getDatabase();
-  
-  // Check if category exists
-  const categoryExists = db.prepare('SELECT * FROM categories WHERE name = ?').get(product.category);
-  if (!categoryExists) {
+export async function createProduct(product: any): Promise<boolean> {
+  const category = await queryOne('SELECT name FROM categories WHERE name = ?', [product.category]);
+  if (!category) {
     console.error('Category does not exist:', product.category);
     return false;
   }
-  
-  const stmt = db.prepare(`
-    INSERT INTO products (id, name, code, category, sub_category, description, long_description, image, price, specs, features, applications, certifications, warranty)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  
+
   try {
-    stmt.run(
+    await execute(`
+      INSERT INTO products (
+        id, name, code, category, sub_category, description, long_description, image, price,
+        specs, features, applications, certifications, warranty
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
       product.id,
       product.name,
       product.code,
@@ -326,8 +449,8 @@ export function createProduct(product: any): boolean {
       JSON.stringify(product.features || []),
       JSON.stringify(product.applications || []),
       JSON.stringify(product.certifications || []),
-      product.warranty
-    );
+      product.warranty,
+    ]);
     return true;
   } catch (error) {
     console.error('Error creating product:', error);
@@ -335,27 +458,36 @@ export function createProduct(product: any): boolean {
   }
 }
 
-export function updateProduct(id: string, updates: any): boolean {
-  const db = getDatabase();
+export async function updateProduct(id: string, updates: any): Promise<boolean> {
+  const allowedFields = new Set([
+    'name', 'code', 'category', 'sub_category', 'description', 'long_description', 'image', 'price',
+    'specs', 'features', 'applications', 'certifications', 'warranty', 'is_offer',
+  ]);
   const fields: string[] = [];
-  const params: any[] = [];
-  
-  Object.keys(updates).forEach(key => {
-    if (key === 'specs' || key === 'features' || key === 'applications' || key === 'certifications') {
-      fields.push(`${key} = ?`);
-      params.push(JSON.stringify(updates[key]));
-    } else {
-      fields.push(`${key} = ?`);
-      params.push(updates[key]);
+  const parameters: unknown[] = [];
+
+  for (const [key, value] of Object.entries(updates)) {
+    if (!allowedFields.has(key)) {
+      continue;
     }
-  });
-  
-  params.push(id);
-  
-  const stmt = db.prepare(`UPDATE products SET ${fields.join(', ')} WHERE id = ?`);
-  
+    fields.push(`${key} = ?`);
+    if (['specs', 'features', 'applications', 'certifications'].includes(key)) {
+      parameters.push(JSON.stringify(value));
+    } else if (key === 'is_offer' && typeof value === 'boolean') {
+      parameters.push(value ? 1 : 0);
+    } else {
+      parameters.push(value);
+    }
+  }
+
+  if (fields.length === 0) {
+    return false;
+  }
+  fields.push('updated_at = CURRENT_TIMESTAMP');
+  parameters.push(id);
+
   try {
-    stmt.run(...params);
+    await execute(`UPDATE products SET ${fields.join(', ')} WHERE id = ?`, parameters);
     return true;
   } catch (error) {
     console.error('Error updating product:', error);
@@ -363,12 +495,9 @@ export function updateProduct(id: string, updates: any): boolean {
   }
 }
 
-export function deleteProduct(id: string): boolean {
-  const db = getDatabase();
-  const stmt = db.prepare('DELETE FROM products WHERE id = ?');
-  
+export async function deleteProduct(id: string): Promise<boolean> {
   try {
-    stmt.run(id);
+    await execute('DELETE FROM products WHERE id = ?', [id]);
     return true;
   } catch (error) {
     console.error('Error deleting product:', error);
@@ -376,25 +505,17 @@ export function deleteProduct(id: string): boolean {
   }
 }
 
-// Category operations
-export function getAllCategories(): any[] {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM categories ORDER BY name');
-  return stmt.all();
+export async function getAllCategories(): Promise<any[]> {
+  return queryRows('SELECT * FROM categories ORDER BY name');
 }
 
-export function getCategoryByName(name: string): any | undefined {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM categories WHERE name = ?');
-  return stmt.get(name);
+export async function getCategoryByName(name: string): Promise<any | undefined> {
+  return queryOne('SELECT * FROM categories WHERE name = ?', [name]);
 }
 
-export function createCategory(name: string, image?: string): boolean {
-  const db = getDatabase();
-  const stmt = db.prepare('INSERT INTO categories (name, image) VALUES (?, ?)');
-  
+export async function createCategory(name: string, image?: string): Promise<boolean> {
   try {
-    stmt.run(name, image || null);
+    await execute('INSERT INTO categories (name, image) VALUES (?, ?)', [name, image || null]);
     return true;
   } catch (error) {
     console.error('Error creating category:', error);
@@ -402,19 +523,48 @@ export function createCategory(name: string, image?: string): boolean {
   }
 }
 
-export function updateCategory(oldName: string, newName: string, image?: string): boolean {
-  const db = getDatabase();
-  
+export async function updateCategory(oldName: string, newName: string, image?: string): Promise<boolean> {
+  const oldCategory = await getCategoryByName(oldName);
+  if (!oldCategory) {
+    return false;
+  }
+  if (oldName !== newName && await getCategoryByName(newName)) {
+    return false;
+  }
+
   try {
-    if (image !== undefined) {
-      // Update category name and image
-      db.prepare('UPDATE categories SET name = ?, image = ? WHERE name = ?').run(newName, image, oldName);
-    } else {
-      // Update only category name
-      db.prepare('UPDATE categories SET name = ? WHERE name = ?').run(newName, oldName);
+    if (oldName === newName) {
+      if (image !== undefined) {
+        await execute('UPDATE categories SET image = ? WHERE name = ?', [image, oldName]);
+      }
+      return true;
     }
-    // Update all products with this category
-    db.prepare('UPDATE products SET category = ? WHERE category = ?').run(newName, oldName);
+
+    const database = getSqliteDatabaseOrNull();
+    if (database && !postgresPool) {
+      const update = database.transaction(() => {
+        database.prepare('INSERT INTO categories (name, image) VALUES (?, ?)').run(newName, image ?? oldCategory.image);
+        database.prepare('UPDATE products SET category = ? WHERE category = ?').run(newName, oldName);
+        database.prepare('UPDATE subcategories SET category_name = ? WHERE category_name = ?').run(newName, oldName);
+        database.prepare('DELETE FROM categories WHERE name = ?').run(oldName);
+      });
+      update();
+    } else {
+      const client = await getPostgresPool().connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('INSERT INTO categories (name, image) VALUES ($1, $2)', [newName, image ?? oldCategory.image]);
+        await client.query('UPDATE products SET category = $1 WHERE category = $2', [newName, oldName]);
+        await client.query('UPDATE subcategories SET category_name = $1 WHERE category_name = $2', [newName, oldName]);
+        await client.query('DELETE FROM categories WHERE name = $1', [oldName]);
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
     return true;
   } catch (error) {
     console.error('Error updating category:', error);
@@ -422,11 +572,13 @@ export function updateCategory(oldName: string, newName: string, image?: string)
   }
 }
 
-export function updateCategoryImage(name: string, image: string): boolean {
-  const db = getDatabase();
-  
+function getSqliteDatabaseOrNull(): Database.Database | null {
+  return sqliteDatabase;
+}
+
+export async function updateCategoryImage(name: string, image: string): Promise<boolean> {
   try {
-    db.prepare('UPDATE categories SET image = ? WHERE name = ?').run(image, name);
+    await execute('UPDATE categories SET image = ? WHERE name = ?', [image, name]);
     return true;
   } catch (error) {
     console.error('Error updating category image:', error);
@@ -434,20 +586,13 @@ export function updateCategoryImage(name: string, image: string): boolean {
   }
 }
 
-export function deleteCategory(name: string): boolean {
-  const db = getDatabase();
-  
+export async function deleteCategory(name: string): Promise<boolean> {
   try {
-    // Check if 'Other' category exists, if not create it
-    const otherCategory = db.prepare('SELECT * FROM categories WHERE name = ?').get('Other');
-    if (!otherCategory) {
-      db.prepare('INSERT INTO categories (name) VALUES (?)').run('Other');
+    if (!await getCategoryByName('Other')) {
+      await execute('INSERT INTO categories (name) VALUES (?)', ['Other']);
     }
-    
-    // Update products to 'Other' category
-    db.prepare('UPDATE products SET category = ? WHERE category = ?').run('Other', name);
-    // Delete category
-    db.prepare('DELETE FROM categories WHERE name = ?').run(name);
+    await execute('UPDATE products SET category = ? WHERE category = ?', ['Other', name]);
+    await execute('DELETE FROM categories WHERE name = ?', [name]);
     return true;
   } catch (error) {
     console.error('Error deleting category:', error);
@@ -455,13 +600,18 @@ export function deleteCategory(name: string): boolean {
   }
 }
 
-// User operations
-export function createUser(name: string, email: string | undefined, phone: string | undefined, password: string, role: string = 'member'): boolean {
-  const db = getDatabase();
-  const stmt = db.prepare('INSERT INTO users (name, email, phone, password, role) VALUES (?, ?, ?, ?, ?)');
-
+export async function createUser(
+  name: string,
+  email: string | undefined,
+  phone: string | undefined,
+  password: string,
+  role = 'member',
+): Promise<boolean> {
   try {
-    stmt.run(name, email, phone, bcrypt.hashSync(password, 12), role);
+    await execute(
+      'INSERT INTO users (name, email, phone, password, role) VALUES (?, ?, ?, ?, ?)',
+      [name, email ?? null, phone ?? null, bcrypt.hashSync(password, 12), role],
+    );
     return true;
   } catch (error) {
     console.error('Error creating user:', error);
@@ -469,42 +619,38 @@ export function createUser(name: string, email: string | undefined, phone: strin
   }
 }
 
-export function getUserByEmail(email: string): any | undefined {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM users WHERE email = ?');
-  return stmt.get(email);
+export async function getUserByEmail(email: string): Promise<any | undefined> {
+  return queryOne('SELECT * FROM users WHERE email = ?', [email]);
 }
 
-export function getUserByPhone(phone: string): any | undefined {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM users WHERE phone = ?');
-  return stmt.get(phone);
+export async function getUserByPhone(phone: string): Promise<any | undefined> {
+  return queryOne('SELECT * FROM users WHERE phone = ?', [phone]);
 }
 
-export function getUserById(id: number): any | undefined {
-  const db = getDatabase();
-  return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+export async function getUserById(id: number): Promise<any | undefined> {
+  return queryOne('SELECT * FROM users WHERE id = ?', [id]);
 }
 
 export function verifyUserPassword(password: string, passwordHash: string): boolean {
   return bcrypt.compareSync(password, passwordHash);
 }
 
-export function getAllUsers(): any[] {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT id, name, email, phone, role, created_at FROM users');
-  return stmt.all();
+export async function getAllUsers(): Promise<any[]> {
+  return queryRows('SELECT id, name, email, phone, role, created_at FROM users');
 }
 
-// Offer operations
-export function createOffer(productId: string, discountPercentage: number, image?: string, validUntil?: string): boolean {
-  const db = getDatabase();
-  const stmt = db.prepare('INSERT INTO offers (product_id, discount_percentage, image, valid_until) VALUES (?, ?, ?, ?)');
-  
+export async function createOffer(
+  productId: string,
+  discountPercentage: number,
+  image?: string,
+  validUntil?: string,
+): Promise<boolean> {
   try {
-    stmt.run(productId, discountPercentage, image || null, validUntil || null);
-    // Mark product as offer
-    db.prepare('UPDATE products SET is_offer = 1 WHERE id = ?').run(productId);
+    await execute(
+      'INSERT INTO offers (product_id, discount_percentage, image, valid_until) VALUES (?, ?, ?, ?)',
+      [productId, discountPercentage, image || null, validUntil || null],
+    );
+    await execute('UPDATE products SET is_offer = 1 WHERE id = ?', [productId]);
     return true;
   } catch (error) {
     console.error('Error creating offer:', error);
@@ -512,26 +658,25 @@ export function createOffer(productId: string, discountPercentage: number, image
   }
 }
 
-export function getAllOffers(): any[] {
-  const db = getDatabase();
-  const stmt = db.prepare(`
+export async function getAllOffers(): Promise<any[]> {
+  const timeCondition = postgresPool
+    ? 'valid_until > CURRENT_TIMESTAMP'
+    : "datetime(valid_until) > datetime('now')";
+  return queryRows(`
     SELECT o.*, p.name, p.image, p.price, p.category
     FROM offers o
     JOIN products p ON o.product_id = p.id
-    WHERE o.valid_until IS NULL OR o.valid_until > datetime('now')
+    WHERE o.valid_until IS NULL OR ${timeCondition}
   `);
-  return stmt.all();
 }
 
-export function deleteOffer(id: number): boolean {
-  const db = getDatabase();
-  
+export async function deleteOffer(id: number): Promise<boolean> {
   try {
-    const offer = db.prepare('SELECT product_id FROM offers WHERE id = ?').get(id);
+    const offer = await queryOne<{ product_id: string }>('SELECT product_id FROM offers WHERE id = ?', [id]);
     if (offer) {
-      db.prepare('UPDATE products SET is_offer = 0 WHERE id = ?').run((offer as any).product_id);
+      await execute('UPDATE products SET is_offer = 0 WHERE id = ?', [offer.product_id]);
     }
-    db.prepare('DELETE FROM offers WHERE id = ?').run(id);
+    await execute('DELETE FROM offers WHERE id = ?', [id]);
     return true;
   } catch (error) {
     console.error('Error deleting offer:', error);
@@ -539,34 +684,25 @@ export function deleteOffer(id: number): boolean {
   }
 }
 
-// Subcategory operations
-export function getSubcategoriesByCategory(categoryName: string): string[] {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT name FROM subcategories WHERE category_name = ? ORDER BY name');
-  const rows = stmt.all(categoryName) as { name: string }[];
-  return rows.map(row => row.name);
+export async function getSubcategoriesByCategory(categoryName: string): Promise<string[]> {
+  const rows = await queryRows<{ name: string }>(
+    'SELECT name FROM subcategories WHERE category_name = ? ORDER BY name',
+    [categoryName],
+  );
+  return rows.map((row) => row.name);
 }
 
-export function getAllSubcategories(): any[] {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM subcategories ORDER BY category_name, name');
-  return stmt.all();
+export async function getAllSubcategories(): Promise<any[]> {
+  return queryRows('SELECT * FROM subcategories ORDER BY category_name, name');
 }
 
-export function createSubcategory(name: string, categoryName: string): boolean {
-  const db = getDatabase();
-  
-  // Check if category exists
-  const categoryExists = db.prepare('SELECT * FROM categories WHERE name = ?').get(categoryName);
-  if (!categoryExists) {
+export async function createSubcategory(name: string, categoryName: string): Promise<boolean> {
+  if (!await getCategoryByName(categoryName)) {
     console.error('Category does not exist:', categoryName);
     return false;
   }
-  
-  const stmt = db.prepare('INSERT INTO subcategories (name, category_name) VALUES (?, ?)');
-  
   try {
-    stmt.run(name, categoryName);
+    await execute('INSERT INTO subcategories (name, category_name) VALUES (?, ?)', [name, categoryName]);
     return true;
   } catch (error) {
     console.error('Error creating subcategory:', error);
@@ -574,11 +710,9 @@ export function createSubcategory(name: string, categoryName: string): boolean {
   }
 }
 
-export function deleteSubcategory(id: number): boolean {
-  const db = getDatabase();
-  
+export async function deleteSubcategory(id: number): Promise<boolean> {
   try {
-    db.prepare('DELETE FROM subcategories WHERE id = ?').run(id);
+    await execute('DELETE FROM subcategories WHERE id = ?', [id]);
     return true;
   } catch (error) {
     console.error('Error deleting subcategory:', error);
@@ -586,13 +720,9 @@ export function deleteSubcategory(id: number): boolean {
   }
 }
 
-// Quote operations
-export function getAllQuotes(): any[] {
-  const db = getDatabase();
-  const stmt = db.prepare('SELECT * FROM quotes ORDER BY submitted_at DESC');
-  const rows = stmt.all() as any[];
-  // Map snake_case DB columns to camelCase for frontend compatibility
-  return rows.map(row => ({
+export async function getAllQuotes(): Promise<any[]> {
+  const rows = await queryRows('SELECT * FROM quotes ORDER BY submitted_at DESC');
+  return rows.map((row) => ({
     id: row.id,
     companyName: row.company_name,
     contactPerson: row.contact_person,
@@ -606,11 +736,11 @@ export function getAllQuotes(): any[] {
     submittedAt: row.submitted_at,
     customEngineeringSupport: !!row.custom_engineering_support,
     estimatedPricingRange: row.estimated_pricing_range,
-    specialistNotes: row.specialist_notes
+    specialistNotes: row.specialist_notes,
   }));
 }
 
-export function createQuote(quote: {
+export async function createQuote(quote: {
   id: string;
   companyName: string;
   contactPerson: string;
@@ -625,15 +755,14 @@ export function createQuote(quote: {
   customEngineeringSupport: boolean;
   estimatedPricingRange: string;
   specialistNotes?: string;
-}): boolean {
-  const db = getDatabase();
-  const stmt = db.prepare(`
-    INSERT INTO quotes (id, company_name, contact_person, email, phone, project_type, timeline, notes, items, status, submitted_at, custom_engineering_support, estimated_pricing_range, specialist_notes)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  
+}): Promise<boolean> {
   try {
-    stmt.run(
+    await execute(`
+      INSERT INTO quotes (
+        id, company_name, contact_person, email, phone, project_type, timeline, notes, items,
+        status, submitted_at, custom_engineering_support, estimated_pricing_range, specialist_notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
       quote.id,
       quote.companyName,
       quote.contactPerson || '',
@@ -647,8 +776,8 @@ export function createQuote(quote: {
       quote.submittedAt || new Date().toISOString(),
       quote.customEngineeringSupport ? 1 : 0,
       quote.estimatedPricingRange || '',
-      quote.specialistNotes || ''
-    );
+      quote.specialistNotes || '',
+    ]);
     return true;
   } catch (error) {
     console.error('Error creating quote:', error);
@@ -656,11 +785,9 @@ export function createQuote(quote: {
   }
 }
 
-export function deleteQuote(id: string): boolean {
-  const db = getDatabase();
-  
+export async function deleteQuote(id: string): Promise<boolean> {
   try {
-    db.prepare('DELETE FROM quotes WHERE id = ?').run(id);
+    await execute('DELETE FROM quotes WHERE id = ?', [id]);
     return true;
   } catch (error) {
     console.error('Error deleting quote:', error);

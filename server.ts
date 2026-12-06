@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { NextFunction, Request, Response } from 'express';
+import express, { NextFunction, Request, RequestHandler, Response } from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -38,7 +38,8 @@ import {
   createQuote,
   deleteQuote,
   hasDatabaseBeenImported,
-  importDatabaseFromPath
+  importDatabaseFromPath,
+  initializeDatabase
 } from './database/db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +48,14 @@ const isProd = isProductionEnv || fs.existsSync(path.resolve(__dirname, 'dist'))
 const sessionCookieName = 'teh_session';
 const sessionDurationMs = 12 * 60 * 60 * 1000;
 let sessionSecret = '';
+
+function asyncRoute(
+  handler: (req: Request, res: Response, next: NextFunction) => unknown,
+): RequestHandler {
+  return (req, res, next) => {
+    void Promise.resolve(handler(req, res, next)).catch(next);
+  };
+}
 
 function getSessionToken(req: Request): string | undefined {
   const cookies = req.headers.cookie?.split(';') ?? [];
@@ -65,11 +74,11 @@ function setSessionCookie(res: Response, userId: number): void {
   });
 }
 
-function requireAuthenticatedUser(req: Request, res: Response, next: NextFunction): void {
+async function loadAuthenticatedUser(req: Request, res: Response): Promise<boolean> {
   const token = getSessionToken(req);
   if (!token) {
     res.status(401).json({ error: 'Authentication required' });
-    return;
+    return false;
   }
 
   let claims: JwtPayload;
@@ -77,20 +86,20 @@ function requireAuthenticatedUser(req: Request, res: Response, next: NextFunctio
     const verified = jwt.verify(token, sessionSecret, { algorithms: ['HS256'] });
     if (typeof verified === 'string' || typeof verified.sub !== 'string') {
       res.status(401).json({ error: 'Invalid session' });
-      return;
+      return false;
     }
     claims = verified;
   } catch {
     res.clearCookie(sessionCookieName, { httpOnly: true, secure: isProductionEnv, sameSite: 'lax', path: '/' });
     res.status(401).json({ error: 'Session expired or invalid' });
-    return;
+    return false;
   }
 
-  const user = getUserById(Number(claims.sub));
+  const user = await getUserById(Number(claims.sub));
   if (!user) {
     res.clearCookie(sessionCookieName, { httpOnly: true, secure: isProductionEnv, sameSite: 'lax', path: '/' });
     res.status(401).json({ error: 'Session user no longer exists' });
-    return;
+    return false;
   }
 
   res.locals.authenticatedUser = {
@@ -100,20 +109,27 @@ function requireAuthenticatedUser(req: Request, res: Response, next: NextFunctio
     phone: user.phone,
     role: user.role
   };
-  next();
+  return true;
 }
 
-function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  requireAuthenticatedUser(req, res, () => {
-    if (res.locals.authenticatedUser.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required' });
-      return;
-    }
+const requireAuthenticatedUser = asyncRoute(async (req, res, next) => {
+  if (await loadAuthenticatedUser(req, res)) {
     next();
-  });
-}
+  }
+});
 
-function requireDatabaseImportToken(req: Request, res: Response, next: NextFunction): void {
+const requireAdmin = asyncRoute(async (req, res, next) => {
+  if (!await loadAuthenticatedUser(req, res)) {
+    return;
+  }
+  if (res.locals.authenticatedUser.role !== 'admin') {
+    res.status(403).json({ error: 'Administrator access required' });
+    return;
+  }
+  next();
+});
+
+const requireDatabaseImportToken = asyncRoute(async (req, res, next) => {
   const expected = process.env.DATABASE_IMPORT_TOKEN;
   const authorization = req.header('authorization') ?? '';
   const supplied = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
@@ -124,12 +140,12 @@ function requireDatabaseImportToken(req: Request, res: Response, next: NextFunct
     res.status(expected ? 401 : 404).json({ error: 'Database import is unavailable or unauthorized' });
     return;
   }
-  if (hasDatabaseBeenImported()) {
+  if (await hasDatabaseBeenImported()) {
     res.status(410).json({ error: 'Database migration has already been completed' });
     return;
   }
   next();
-}
+});
 
 // Lazy initialization of GoogleGenAI
 let aiInstance: GoogleGenAI | null = null;
@@ -152,6 +168,7 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 async function startServer() {
+  await initializeDatabase();
   const configuredSessionSecret = process.env.SESSION_SECRET;
   if (isProductionEnv && (!configuredSessionSecret || configuredSessionSecret.length < 32)) {
     throw new Error('SESSION_SECRET must be set to a random value of at least 32 characters in production.');
@@ -172,7 +189,7 @@ async function startServer() {
     '/api/admin/import-database',
     requireDatabaseImportToken,
     express.raw({ type: 'application/vnd.sqlite3', limit: '100mb' }),
-    (req: Request, res: Response) => {
+    asyncRoute(async (req: Request, res: Response) => {
       if (!Buffer.isBuffer(req.body)) {
         res.status(400).json({ error: 'Expected a SQLite database backup' });
         return;
@@ -181,7 +198,7 @@ async function startServer() {
       const tempPath = path.join(os.tmpdir(), `teh-import-${randomBytes(12).toString('hex')}.db`);
       try {
         fs.writeFileSync(tempPath, req.body, { flag: 'wx' });
-        const counts = importDatabaseFromPath(tempPath);
+        const counts = await importDatabaseFromPath(tempPath);
         res.json({ success: true, imported: counts });
       } catch (error) {
         console.error('Database import failed:', error);
@@ -191,23 +208,23 @@ async function startServer() {
           fs.unlinkSync(tempPath);
         }
       }
-    }
+    })
   );
 
   // 1. Get entire catalog
-  app.get('/api/catalog', (req: Request, res: Response) => {
-    const products = getAllProducts();
+  app.get('/api/catalog', asyncRoute(async (req, res) => {
+    const products = await getAllProducts();
     res.json({ products });
-  });
+  }));
 
   // 1.1 Get filtered catalog with price range and category
-  app.get('/api/catalog/filter', (req: Request, res: Response) => {
+  app.get('/api/catalog/filter', asyncRoute(async (req, res) => {
     const { category, minPrice, maxPrice, search } = req.query;
     
     const minPriceNum = minPrice ? parseFloat(minPrice as string) : undefined;
     const maxPriceNum = maxPrice ? parseFloat(maxPrice as string) : undefined;
     
-    const products = getFilteredProducts(
+    const products = await getFilteredProducts(
       category as string,
       minPriceNum,
       maxPriceNum,
@@ -215,32 +232,32 @@ async function startServer() {
     );
     
     res.json({ products });
-  });
+  }));
 
   // 1.2 Get all categories
-  app.get('/api/categories', (req: Request, res: Response) => {
-    const categories = getAllCategories();
+  app.get('/api/categories', asyncRoute(async (req, res) => {
+    const categories = await getAllCategories();
     res.json({ categories });
-  });
+  }));
 
   // 1.3 Create category
-  app.post('/api/categories', requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/categories', requireAdmin, asyncRoute(async (req, res) => {
     const { name, image } = req.body;
     if (!name) {
       res.status(400).json({ error: 'Category name is required' });
       return;
     }
     
-    const success = createCategory(name, image);
+    const success = await createCategory(name, image);
     if (success) {
-      res.json({ success: true, categories: getAllCategories() });
+      res.json({ success: true, categories: await getAllCategories() });
     } else {
       res.status(400).json({ error: 'Failed to create category' });
     }
-  });
+  }));
 
   // 1.4 Update category
-  app.put('/api/categories/:oldName', requireAdmin, (req: Request, res: Response) => {
+  app.put('/api/categories/:oldName', requireAdmin, asyncRoute(async (req, res) => {
     const { oldName } = req.params;
     const { newName, image } = req.body;
     
@@ -249,16 +266,16 @@ async function startServer() {
       return;
     }
     
-    const success = updateCategory(oldName, newName, image);
+    const success = await updateCategory(oldName, newName, image);
     if (success) {
-      res.json({ success: true, categories: getAllCategories() });
+      res.json({ success: true, categories: await getAllCategories() });
     } else {
       res.status(400).json({ error: 'Failed to update category' });
     }
-  });
+  }));
 
   // 1.4.1 Update category image only
-  app.patch('/api/categories/:name/image', requireAdmin, (req: Request, res: Response) => {
+  app.patch('/api/categories/:name/image', requireAdmin, asyncRoute(async (req, res) => {
     const { name } = req.params;
     const { image } = req.body;
     
@@ -267,28 +284,28 @@ async function startServer() {
       return;
     }
     
-    const success = updateCategoryImage(name, image);
+    const success = await updateCategoryImage(name, image);
     if (success) {
-      res.json({ success: true, categories: getAllCategories() });
+      res.json({ success: true, categories: await getAllCategories() });
     } else {
       res.status(400).json({ error: 'Failed to update category image' });
     }
-  });
+  }));
 
   // 1.5 Delete category
-  app.delete('/api/categories/:name', requireAdmin, (req: Request, res: Response) => {
+  app.delete('/api/categories/:name', requireAdmin, asyncRoute(async (req, res) => {
     const { name } = req.params;
     
-    const success = deleteCategory(name);
+    const success = await deleteCategory(name);
     if (success) {
-      res.json({ success: true, categories: getAllCategories() });
+      res.json({ success: true, categories: await getAllCategories() });
     } else {
       res.status(400).json({ error: 'Failed to delete category' });
     }
-  });
+  }));
 
   // 1.6 User registration
-  app.post('/api/users/register', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), (req: Request, res: Response) => {
+  app.post('/api/users/register', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
     const { name, email, phone, password } = req.body;
 
     if (!name || typeof password !== 'string' || (!email && !phone)) {
@@ -298,7 +315,7 @@ async function startServer() {
 
     // Check if email already exists
     if (email) {
-      const existingUser = getUserByEmail(email);
+      const existingUser = await getUserByEmail(email);
       if (existingUser) {
         res.status(400).json({ error: 'Email already registered' });
         return;
@@ -307,7 +324,7 @@ async function startServer() {
 
     // Check if phone already exists
     if (phone) {
-      const existingUser = getUserByPhone(phone);
+      const existingUser = await getUserByPhone(phone);
       if (existingUser) {
         res.status(400).json({ error: 'Phone number already registered' });
         return;
@@ -319,16 +336,16 @@ async function startServer() {
       return;
     }
 
-    const success = createUser(name, email, phone, password);
+    const success = await createUser(name, email, phone, password);
     if (success) {
       res.json({ success: true });
     } else {
       res.status(400).json({ error: 'Failed to create user' });
     }
-  });
+  }));
 
   // 1.7 User login
-  app.post('/api/users/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), (req: Request, res: Response) => {
+  app.post('/api/users/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
     const { email, phone, password } = req.body;
 
     if (typeof password !== 'string' || (!email && !phone)) {
@@ -338,9 +355,9 @@ async function startServer() {
 
     let user;
     if (email) {
-      user = getUserByEmail(email);
+      user = await getUserByEmail(email);
     } else if (phone) {
-      user = getUserByPhone(phone);
+      user = await getUserByPhone(phone);
     }
 
     if (!user || !verifyUserPassword(password, user.password)) {
@@ -360,7 +377,7 @@ async function startServer() {
         role: user.role
       }
     });
-  });
+  }));
 
   app.get('/api/users/session', requireAuthenticatedUser, (req: Request, res: Response) => {
     res.json({ user: res.locals.authenticatedUser });
@@ -372,19 +389,19 @@ async function startServer() {
   });
 
   // 1.8 Get all users (admin only)
-  app.get('/api/users', requireAdmin, (req: Request, res: Response) => {
-    const users = getAllUsers();
+  app.get('/api/users', requireAdmin, asyncRoute(async (req, res) => {
+    const users = await getAllUsers();
     res.json({ users });
-  });
+  }));
 
   // 1.9 Get all offers
-  app.get('/api/offers', (req: Request, res: Response) => {
-    const offers = getAllOffers();
+  app.get('/api/offers', asyncRoute(async (req, res) => {
+    const offers = await getAllOffers();
     res.json({ offers });
-  });
+  }));
 
   // 1.10 Create offer
-  app.post('/api/offers', requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/offers', requireAdmin, asyncRoute(async (req, res) => {
     const { productId, discountPercentage, image, validUntil } = req.body;
     
     if (!productId || !discountPercentage) {
@@ -392,41 +409,41 @@ async function startServer() {
       return;
     }
     
-    const success = createOffer(productId, discountPercentage, image, validUntil);
+    const success = await createOffer(productId, discountPercentage, image, validUntil);
     if (success) {
-      res.json({ success: true, offers: getAllOffers() });
+      res.json({ success: true, offers: await getAllOffers() });
     } else {
       res.status(400).json({ error: 'Failed to create offer' });
     }
-  });
+  }));
 
   // 1.11 Delete offer
-  app.delete('/api/offers/:id', requireAdmin, (req: Request, res: Response) => {
+  app.delete('/api/offers/:id', requireAdmin, asyncRoute(async (req, res) => {
     const { id } = req.params;
     
-    const success = deleteOffer(parseInt(id));
+    const success = await deleteOffer(parseInt(id));
     if (success) {
-      res.json({ success: true, offers: getAllOffers() });
+      res.json({ success: true, offers: await getAllOffers() });
     } else {
       res.status(400).json({ error: 'Failed to delete offer' });
     }
-  });
+  }));
 
   // 1.12 Get subcategories by category
-  app.get('/api/subcategories/:categoryName', (req: Request, res: Response) => {
+  app.get('/api/subcategories/:categoryName', asyncRoute(async (req, res) => {
     const { categoryName } = req.params;
-    const subcategories = getSubcategoriesByCategory(categoryName);
+    const subcategories = await getSubcategoriesByCategory(categoryName);
     res.json({ subcategories });
-  });
+  }));
 
   // 1.13 Get all subcategories
-  app.get('/api/subcategories', (req: Request, res: Response) => {
-    const subcategories = getAllSubcategories();
+  app.get('/api/subcategories', asyncRoute(async (req, res) => {
+    const subcategories = await getAllSubcategories();
     res.json({ subcategories });
-  });
+  }));
 
   // 1.14 Create subcategory
-  app.post('/api/subcategories', requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/subcategories', requireAdmin, asyncRoute(async (req, res) => {
     const { name, categoryName } = req.body;
     
     if (!name || !categoryName) {
@@ -434,65 +451,65 @@ async function startServer() {
       return;
     }
     
-    const success = createSubcategory(name, categoryName);
+    const success = await createSubcategory(name, categoryName);
     if (success) {
-      res.json({ success: true, subcategories: getAllSubcategories() });
+      res.json({ success: true, subcategories: await getAllSubcategories() });
     } else {
       res.status(400).json({ error: 'Failed to create subcategory' });
     }
-  });
+  }));
 
   // 1.15 Delete subcategory
-  app.delete('/api/subcategories/:id', requireAdmin, (req: Request, res: Response) => {
+  app.delete('/api/subcategories/:id', requireAdmin, asyncRoute(async (req, res) => {
     const { id } = req.params;
     
-    const success = deleteSubcategory(parseInt(id));
+    const success = await deleteSubcategory(parseInt(id));
     if (success) {
-      res.json({ success: true, subcategories: getAllSubcategories() });
+      res.json({ success: true, subcategories: await getAllSubcategories() });
     } else {
       res.status(400).json({ error: 'Failed to delete subcategory' });
     }
-  });
+  }));
 
   // 1.6 Create product
-  app.post('/api/products', requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/products', requireAdmin, asyncRoute(async (req, res) => {
     const product = req.body;
     
-    const success = createProduct(product);
+    const success = await createProduct(product);
     if (success) {
-      res.json({ success: true, products: getAllProducts() });
+      res.json({ success: true, products: await getAllProducts() });
     } else {
       res.status(400).json({ error: 'Failed to create product' });
     }
-  });
+  }));
 
   // 1.7 Update product
-  app.put('/api/products/:id', requireAdmin, (req: Request, res: Response) => {
+  app.put('/api/products/:id', requireAdmin, asyncRoute(async (req, res) => {
     const { id } = req.params;
     const updates = req.body;
     
-    const success = updateProduct(id, updates);
+    const success = await updateProduct(id, updates);
     if (success) {
-      res.json({ success: true, products: getAllProducts() });
+      res.json({ success: true, products: await getAllProducts() });
     } else {
       res.status(400).json({ error: 'Failed to update product' });
     }
-  });
+  }));
 
   // 1.8 Delete product
-  app.delete('/api/products/:id', requireAdmin, (req: Request, res: Response) => {
+  app.delete('/api/products/:id', requireAdmin, asyncRoute(async (req, res) => {
     const { id } = req.params;
     
-    const success = deleteProduct(id);
+    const success = await deleteProduct(id);
     if (success) {
-      res.json({ success: true, products: getAllProducts() });
+      res.json({ success: true, products: await getAllProducts() });
     } else {
       res.status(400).json({ error: 'Failed to delete product' });
     }
-  });
+  }));
 
   // 2. Submit RFQ (creates a new interactive RFQ status card)
-  app.post('/api/quote/submit', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), (req: Request, res: Response) => {
+  app.post('/api/quote/submit', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
     try {
       const { companyName, contactPerson, email, phone, projectType, timeline, notes, items, customEngineeringSupport } = req.body;
 
@@ -502,15 +519,15 @@ async function startServer() {
       }
 
       // Map incoming line items
-      const enrichedItems = items.map((userItem: any) => {
-        const found = getProductById(userItem.productId);
+      const enrichedItems = await Promise.all(items.map(async (userItem: any) => {
+        const found = await getProductById(userItem.productId);
         return {
           productId: userItem.productId,
           quantity: userItem.quantity || 1,
           productName: found ? found.name : "Specialized TEH Component",
           productCode: found ? found.code : "TE-SPECIAL-X"
         };
-      });
+      }));
 
       // Generate realistic price estimates
       let totalQty = enrichedItems.reduce((acc: number, it: any) => acc + it.quantity, 0);
@@ -535,7 +552,7 @@ async function startServer() {
       };
 
       // Save to database
-      const saved = createQuote(newQuote);
+      const saved = await createQuote(newQuote);
       if (saved) {
         res.status(201).json({ success: true, quote: newQuote });
       } else {
@@ -544,29 +561,29 @@ async function startServer() {
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  }));
 
   // 3. Get all active B2B RFQs
-  app.get('/api/quotes', requireAdmin, (req: Request, res: Response) => {
-    const quotes = getAllQuotes();
+  app.get('/api/quotes', requireAdmin, asyncRoute(async (req, res) => {
+    const quotes = await getAllQuotes();
     res.json({ quotes });
-  });
+  }));
 
   // 3.1 Delete a quote by ID
-  app.delete('/api/quotes/:id', requireAdmin, (req: Request, res: Response) => {
+  app.delete('/api/quotes/:id', requireAdmin, asyncRoute(async (req, res) => {
     const { id } = req.params;
     
-    const success = deleteQuote(id);
+    const success = await deleteQuote(id);
     if (success) {
-      const quotes = getAllQuotes();
+      const quotes = await getAllQuotes();
       res.json({ success: true, quotes });
     } else {
       res.status(404).json({ error: 'Quote not found' });
     }
-  });
+  }));
 
   // 4. Gemini Matchmaker (Analyzes project description, matching it against available products, outputting details in JSON)
-  app.post('/api/gemini/matchmaker', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), async (req: Request, res: Response) => {
+  app.post('/api/gemini/matchmaker', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
     try {
       const { projectDescription, industry } = req.body;
       if (!projectDescription) {
@@ -580,7 +597,7 @@ async function startServer() {
 Your job is to read a project description from a client, analyze their implicit high-performance requirements, match them against our catalog of products, and recommend the best technical outfitting.
 
 Here is the exact catalog of TEH Products at your disposal:
-${JSON.stringify(getAllProducts(), null, 2)}
+${JSON.stringify(await getAllProducts(), null, 2)}
 
 You must return a highly structured, valid JSON object following this JSON Schema:
 {
@@ -623,7 +640,7 @@ Do not include any greeting or conversational filler before or after the JSON. R
       console.error("Gemini Matchmaker error:", err);
       res.status(500).json({ error: err.message || "An unexpected error occurred during the technical evaluation." });
     }
-  });
+  }));
 
   // === PROD VS DEV HANDLERS ===
   if (!isProd) {
@@ -648,4 +665,7 @@ Do not include any greeting or conversational filler before or after the JSON. R
   });
 }
 
-startServer();
+startServer().catch((error) => {
+  console.error('Server startup failed:', error);
+  process.exitCode = 1;
+});
