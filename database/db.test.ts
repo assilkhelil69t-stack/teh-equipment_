@@ -103,10 +103,18 @@ test('imports SQLite data into the PostgreSQL adapter', async () => {
   const counts = await database.importDatabaseFromPath(sourcePath);
   const importedUser = await database.getUserByEmail('admin@example.test');
 
-  assert.equal(counts.products, 1);
+  assert.deepEqual(counts, {
+    users: 1,
+    categories: 1,
+    subcategories: 1,
+    products: 1,
+    offers: 1,
+    quotes: 1
+  });
   assert.ok(importedUser);
   assert.equal(database.verifyUserPassword('legacy-password', importedUser.password), true);
   assert.equal((await database.getProductById('test-product'))?.image, 'data:image/png;base64,cHJvZHVjdA==');
+  assert.deepEqual(await database.getSubcategoriesByCategory('Test Category'), ['Test Subcategory']);
   assert.equal((await database.getAllOffers()).length, 1);
   assert.equal((await database.getAllQuotes()).length, 1);
   assert.equal(await database.hasDatabaseBeenImported(), true);
