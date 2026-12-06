@@ -112,7 +112,7 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
         return;
       }
 
-      if (password.length < 4) {
+      if (password.length < 8) {
         setError(t('errorShortPassword'));
         return;
       }
@@ -143,7 +143,11 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
           const loginResponse = await fetch('/api/users/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: email.trim(), password })
+            body: JSON.stringify({
+              email: signupMethod === 'email' ? email.trim() : undefined,
+              phone: signupMethod === 'phone' ? phone.trim() : undefined,
+              password
+            })
           });
 
           const loginData = await loginResponse.json();

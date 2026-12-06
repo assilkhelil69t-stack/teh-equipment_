@@ -1,9 +1,13 @@
-import express, { Request, Response } from 'express';
+import 'dotenv/config';
+import express, { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { randomBytes, timingSafeEqual } from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
-import dotenv from 'dotenv';
+import rateLimit from 'express-rate-limit';
+import jwt, { JwtPayload } from 'jsonwebtoken';
 import { PRODUCTS } from './src/data/products.js'; // Use proper extension since we're in ESM
 import { 
   getAllProducts, 
@@ -20,7 +24,9 @@ import {
   createUser,
   getUserByEmail,
   getUserByPhone,
+  getUserById,
   getAllUsers,
+  verifyUserPassword,
   createOffer,
   getAllOffers,
   deleteOffer,
@@ -30,13 +36,100 @@ import {
   deleteSubcategory,
   getAllQuotes,
   createQuote,
-  deleteQuote
+  deleteQuote,
+  hasDatabaseBeenImported,
+  importDatabaseFromPath
 } from './database/db.js';
 
-dotenv.config();
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const isProd = process.env.NODE_ENV === 'production' || fs.existsSync(path.resolve(__dirname, 'dist'));
+const isProductionEnv = process.env.NODE_ENV === 'production';
+const isProd = isProductionEnv || fs.existsSync(path.resolve(__dirname, 'dist'));
+const sessionCookieName = 'teh_session';
+const sessionDurationMs = 12 * 60 * 60 * 1000;
+let sessionSecret = '';
+
+function getSessionToken(req: Request): string | undefined {
+  const cookies = req.headers.cookie?.split(';') ?? [];
+  const sessionCookie = cookies.map((cookie) => cookie.trim()).find((cookie) => cookie.startsWith(`${sessionCookieName}=`));
+  return sessionCookie ? sessionCookie.slice(sessionCookieName.length + 1) : undefined;
+}
+
+function setSessionCookie(res: Response, userId: number): void {
+  const token = jwt.sign({ sub: String(userId) }, sessionSecret, { algorithm: 'HS256', expiresIn: '12h' });
+  res.cookie(sessionCookieName, token, {
+    httpOnly: true,
+    secure: isProductionEnv,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: sessionDurationMs
+  });
+}
+
+function requireAuthenticatedUser(req: Request, res: Response, next: NextFunction): void {
+  const token = getSessionToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+
+  let claims: JwtPayload;
+  try {
+    const verified = jwt.verify(token, sessionSecret, { algorithms: ['HS256'] });
+    if (typeof verified === 'string' || typeof verified.sub !== 'string') {
+      res.status(401).json({ error: 'Invalid session' });
+      return;
+    }
+    claims = verified;
+  } catch {
+    res.clearCookie(sessionCookieName, { httpOnly: true, secure: isProductionEnv, sameSite: 'lax', path: '/' });
+    res.status(401).json({ error: 'Session expired or invalid' });
+    return;
+  }
+
+  const user = getUserById(Number(claims.sub));
+  if (!user) {
+    res.clearCookie(sessionCookieName, { httpOnly: true, secure: isProductionEnv, sameSite: 'lax', path: '/' });
+    res.status(401).json({ error: 'Session user no longer exists' });
+    return;
+  }
+
+  res.locals.authenticatedUser = {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    phone: user.phone,
+    role: user.role
+  };
+  next();
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  requireAuthenticatedUser(req, res, () => {
+    if (res.locals.authenticatedUser.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator access required' });
+      return;
+    }
+    next();
+  });
+}
+
+function requireDatabaseImportToken(req: Request, res: Response, next: NextFunction): void {
+  const expected = process.env.DATABASE_IMPORT_TOKEN;
+  const authorization = req.header('authorization') ?? '';
+  const supplied = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  const expectedBytes = Buffer.from(expected ?? '');
+  const suppliedBytes = Buffer.from(supplied);
+
+  if (!expected || expected.length < 32 || expectedBytes.length !== suppliedBytes.length || !timingSafeEqual(expectedBytes, suppliedBytes)) {
+    res.status(expected ? 401 : 404).json({ error: 'Database import is unavailable or unauthorized' });
+    return;
+  }
+  if (hasDatabaseBeenImported()) {
+    res.status(410).json({ error: 'Database migration has already been completed' });
+    return;
+  }
+  next();
+}
 
 // Lazy initialization of GoogleGenAI
 let aiInstance: GoogleGenAI | null = null;
@@ -59,10 +152,47 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 async function startServer() {
+  const configuredSessionSecret = process.env.SESSION_SECRET;
+  if (isProductionEnv && (!configuredSessionSecret || configuredSessionSecret.length < 32)) {
+    throw new Error('SESSION_SECRET must be set to a random value of at least 32 characters in production.');
+  }
+  sessionSecret = configuredSessionSecret || randomBytes(32).toString('hex');
+
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '10mb' }));
 
   // === API ENDPOINTS ===
+
+  app.get('/api/health', (req: Request, res: Response) => {
+    res.json({ status: 'ok' });
+  });
+
+  app.post(
+    '/api/admin/import-database',
+    requireDatabaseImportToken,
+    express.raw({ type: 'application/vnd.sqlite3', limit: '100mb' }),
+    (req: Request, res: Response) => {
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: 'Expected a SQLite database backup' });
+        return;
+      }
+
+      const tempPath = path.join(os.tmpdir(), `teh-import-${randomBytes(12).toString('hex')}.db`);
+      try {
+        fs.writeFileSync(tempPath, req.body, { flag: 'wx' });
+        const counts = importDatabaseFromPath(tempPath);
+        res.json({ success: true, imported: counts });
+      } catch (error) {
+        console.error('Database import failed:', error);
+        res.status(500).json({ error: 'Database import failed; verify the backup and server logs.' });
+      } finally {
+        if (fs.existsSync(tempPath)) {
+          fs.unlinkSync(tempPath);
+        }
+      }
+    }
+  );
 
   // 1. Get entire catalog
   app.get('/api/catalog', (req: Request, res: Response) => {
@@ -94,7 +224,7 @@ async function startServer() {
   });
 
   // 1.3 Create category
-  app.post('/api/categories', (req: Request, res: Response) => {
+  app.post('/api/categories', requireAdmin, (req: Request, res: Response) => {
     const { name, image } = req.body;
     if (!name) {
       res.status(400).json({ error: 'Category name is required' });
@@ -110,7 +240,7 @@ async function startServer() {
   });
 
   // 1.4 Update category
-  app.put('/api/categories/:oldName', (req: Request, res: Response) => {
+  app.put('/api/categories/:oldName', requireAdmin, (req: Request, res: Response) => {
     const { oldName } = req.params;
     const { newName, image } = req.body;
     
@@ -128,7 +258,7 @@ async function startServer() {
   });
 
   // 1.4.1 Update category image only
-  app.patch('/api/categories/:name/image', (req: Request, res: Response) => {
+  app.patch('/api/categories/:name/image', requireAdmin, (req: Request, res: Response) => {
     const { name } = req.params;
     const { image } = req.body;
     
@@ -146,7 +276,7 @@ async function startServer() {
   });
 
   // 1.5 Delete category
-  app.delete('/api/categories/:name', (req: Request, res: Response) => {
+  app.delete('/api/categories/:name', requireAdmin, (req: Request, res: Response) => {
     const { name } = req.params;
     
     const success = deleteCategory(name);
@@ -158,10 +288,10 @@ async function startServer() {
   });
 
   // 1.6 User registration
-  app.post('/api/users/register', (req: Request, res: Response) => {
+  app.post('/api/users/register', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), (req: Request, res: Response) => {
     const { name, email, phone, password } = req.body;
 
-    if (!name || !password || (!email && !phone)) {
+    if (!name || typeof password !== 'string' || (!email && !phone)) {
       res.status(400).json({ error: 'Name, password, and either email or phone are required' });
       return;
     }
@@ -184,6 +314,11 @@ async function startServer() {
       }
     }
 
+    if (typeof password !== 'string' || password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters long' });
+      return;
+    }
+
     const success = createUser(name, email, phone, password);
     if (success) {
       res.json({ success: true });
@@ -193,10 +328,10 @@ async function startServer() {
   });
 
   // 1.7 User login
-  app.post('/api/users/login', (req: Request, res: Response) => {
+  app.post('/api/users/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), (req: Request, res: Response) => {
     const { email, phone, password } = req.body;
 
-    if (!password || (!email && !phone)) {
+    if (typeof password !== 'string' || (!email && !phone)) {
       res.status(400).json({ error: 'Password and either email or phone are required' });
       return;
     }
@@ -208,15 +343,12 @@ async function startServer() {
       user = getUserByPhone(phone);
     }
 
-    if (!user) {
-      res.status(401).json({ error: 'User not found. Please register first.' });
+    if (!user || !verifyUserPassword(password, user.password)) {
+      res.status(401).json({ error: 'Invalid email/phone or password' });
       return;
     }
 
-    if (user.password !== password) {
-      res.status(401).json({ error: 'Invalid password' });
-      return;
-    }
+    setSessionCookie(res, user.id);
 
     res.json({
       success: true,
@@ -230,8 +362,17 @@ async function startServer() {
     });
   });
 
+  app.get('/api/users/session', requireAuthenticatedUser, (req: Request, res: Response) => {
+    res.json({ user: res.locals.authenticatedUser });
+  });
+
+  app.post('/api/users/logout', (req: Request, res: Response) => {
+    res.clearCookie(sessionCookieName, { httpOnly: true, secure: isProductionEnv, sameSite: 'lax', path: '/' });
+    res.json({ success: true });
+  });
+
   // 1.8 Get all users (admin only)
-  app.get('/api/users', (req: Request, res: Response) => {
+  app.get('/api/users', requireAdmin, (req: Request, res: Response) => {
     const users = getAllUsers();
     res.json({ users });
   });
@@ -243,7 +384,7 @@ async function startServer() {
   });
 
   // 1.10 Create offer
-  app.post('/api/offers', (req: Request, res: Response) => {
+  app.post('/api/offers', requireAdmin, (req: Request, res: Response) => {
     const { productId, discountPercentage, image, validUntil } = req.body;
     
     if (!productId || !discountPercentage) {
@@ -260,7 +401,7 @@ async function startServer() {
   });
 
   // 1.11 Delete offer
-  app.delete('/api/offers/:id', (req: Request, res: Response) => {
+  app.delete('/api/offers/:id', requireAdmin, (req: Request, res: Response) => {
     const { id } = req.params;
     
     const success = deleteOffer(parseInt(id));
@@ -285,7 +426,7 @@ async function startServer() {
   });
 
   // 1.14 Create subcategory
-  app.post('/api/subcategories', (req: Request, res: Response) => {
+  app.post('/api/subcategories', requireAdmin, (req: Request, res: Response) => {
     const { name, categoryName } = req.body;
     
     if (!name || !categoryName) {
@@ -302,7 +443,7 @@ async function startServer() {
   });
 
   // 1.15 Delete subcategory
-  app.delete('/api/subcategories/:id', (req: Request, res: Response) => {
+  app.delete('/api/subcategories/:id', requireAdmin, (req: Request, res: Response) => {
     const { id } = req.params;
     
     const success = deleteSubcategory(parseInt(id));
@@ -314,7 +455,7 @@ async function startServer() {
   });
 
   // 1.6 Create product
-  app.post('/api/products', (req: Request, res: Response) => {
+  app.post('/api/products', requireAdmin, (req: Request, res: Response) => {
     const product = req.body;
     
     const success = createProduct(product);
@@ -326,7 +467,7 @@ async function startServer() {
   });
 
   // 1.7 Update product
-  app.put('/api/products/:id', (req: Request, res: Response) => {
+  app.put('/api/products/:id', requireAdmin, (req: Request, res: Response) => {
     const { id } = req.params;
     const updates = req.body;
     
@@ -339,7 +480,7 @@ async function startServer() {
   });
 
   // 1.8 Delete product
-  app.delete('/api/products/:id', (req: Request, res: Response) => {
+  app.delete('/api/products/:id', requireAdmin, (req: Request, res: Response) => {
     const { id } = req.params;
     
     const success = deleteProduct(id);
@@ -351,7 +492,7 @@ async function startServer() {
   });
 
   // 2. Submit RFQ (creates a new interactive RFQ status card)
-  app.post('/api/quote/submit', (req: Request, res: Response) => {
+  app.post('/api/quote/submit', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), (req: Request, res: Response) => {
     try {
       const { companyName, contactPerson, email, phone, projectType, timeline, notes, items, customEngineeringSupport } = req.body;
 
@@ -406,13 +547,13 @@ async function startServer() {
   });
 
   // 3. Get all active B2B RFQs
-  app.get('/api/quotes', (req: Request, res: Response) => {
+  app.get('/api/quotes', requireAdmin, (req: Request, res: Response) => {
     const quotes = getAllQuotes();
     res.json({ quotes });
   });
 
   // 3.1 Delete a quote by ID
-  app.delete('/api/quotes/:id', (req: Request, res: Response) => {
+  app.delete('/api/quotes/:id', requireAdmin, (req: Request, res: Response) => {
     const { id } = req.params;
     
     const success = deleteQuote(id);
@@ -425,7 +566,7 @@ async function startServer() {
   });
 
   // 4. Gemini Matchmaker (Analyzes project description, matching it against available products, outputting details in JSON)
-  app.post('/api/gemini/matchmaker', async (req: Request, res: Response) => {
+  app.post('/api/gemini/matchmaker', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), async (req: Request, res: Response) => {
     try {
       const { projectDescription, industry } = req.body;
       if (!projectDescription) {

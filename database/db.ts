@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import bcrypt from 'bcryptjs';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -11,6 +12,25 @@ const DB_PATH = process.env.DB_PATH && process.env.DB_PATH.length > 0
   ? path.resolve(process.env.DB_PATH)
   : path.join(__dirname, 'teh_database.db');
 const SCHEMA_PATH = path.join(__dirname, 'schema.sql');
+
+function isPasswordHash(password: string): boolean {
+  return /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(password);
+}
+
+function hashLegacyPasswords(db: Database.Database): void {
+  const rows = db.prepare('SELECT id, password FROM users').all() as Array<{ id: number; password: string }>;
+  const updatePassword = db.prepare('UPDATE users SET password = ? WHERE id = ?');
+
+  const migrate = db.transaction(() => {
+    for (const row of rows) {
+      if (!isPasswordHash(row.password)) {
+        updatePassword.run(bcrypt.hashSync(row.password, 12), row.id);
+      }
+    }
+  });
+
+  migrate();
+}
 
 // Initialize database
 export function initializeDatabase(): Database.Database {
@@ -126,6 +146,9 @@ export function initializeDatabase(): Database.Database {
     }
   }
 
+  db.exec('CREATE TABLE IF NOT EXISTS migration_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  hashLegacyPasswords(db);
+
   return db;
 }
 
@@ -137,6 +160,83 @@ export function getDatabase(): Database.Database {
     dbInstance = initializeDatabase();
   }
   return dbInstance;
+}
+
+export function closeDatabase(): void {
+  dbInstance?.close();
+  dbInstance = null;
+}
+
+export function importDatabaseFromPath(sourcePath: string): Record<string, number> {
+  const db = getDatabase();
+  const source = new Database(sourcePath, { readonly: true, fileMustExist: true });
+  const tableNames = ['users', 'categories', 'subcategories', 'products', 'offers', 'quotes'];
+
+  try {
+    const alreadyPopulated = tableNames.some((table) =>
+      (db.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get() as { count: number }).count > 0,
+    );
+    if (alreadyPopulated) {
+      throw new Error('Remote database is not empty; refusing to overwrite existing records.');
+    }
+
+    const sourceTables = new Set(
+      (source.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
+        .map((table) => table.name),
+    );
+    const missingTables = tableNames.filter((table) => !sourceTables.has(table));
+    if (missingTables.length > 0) {
+      throw new Error(`Database backup is missing required tables: ${missingTables.join(', ')}`);
+    }
+
+    db.prepare('ATTACH DATABASE ? AS import_source').run(sourcePath);
+    try {
+      const importedCounts: Record<string, number> = {};
+      const importTables = db.transaction(() => {
+        db.exec(`
+          DELETE FROM offers;
+          DELETE FROM products;
+          DELETE FROM subcategories;
+          DELETE FROM categories;
+          DELETE FROM users;
+          DELETE FROM quotes;
+        `);
+
+        for (const table of ['categories', 'users', 'subcategories', 'products', 'offers', 'quotes']) {
+          const sourceColumns = new Set(
+            (source.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>)
+              .map((column) => column.name),
+          );
+          const targetColumns = (db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>)
+            .map((column) => column.name)
+            .filter((name) => sourceColumns.has(name));
+
+          if (targetColumns.length === 0) {
+            throw new Error(`Database backup has no compatible columns for ${table}`);
+          }
+
+          const columns = targetColumns.map((column) => `"${column}"`).join(', ');
+          db.exec(`INSERT INTO main."${table}" (${columns}) SELECT ${columns} FROM import_source."${table}"`);
+          importedCounts[table] = (db.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get() as { count: number }).count;
+        }
+
+        hashLegacyPasswords(db);
+        db.prepare("INSERT INTO migration_metadata (key, value) VALUES ('database_imported_at', ?)").run(new Date().toISOString());
+      });
+
+      importTables();
+      return importedCounts;
+    } finally {
+      db.prepare('DETACH DATABASE import_source').run();
+    }
+  } finally {
+    source.close();
+  }
+}
+
+export function hasDatabaseBeenImported(): boolean {
+  const db = getDatabase();
+  return Boolean(db.prepare("SELECT 1 FROM migration_metadata WHERE key = 'database_imported_at'").get());
 }
 
 // Product operations
@@ -361,7 +461,7 @@ export function createUser(name: string, email: string | undefined, phone: strin
   const stmt = db.prepare('INSERT INTO users (name, email, phone, password, role) VALUES (?, ?, ?, ?, ?)');
 
   try {
-    stmt.run(name, email, phone, password, role);
+    stmt.run(name, email, phone, bcrypt.hashSync(password, 12), role);
     return true;
   } catch (error) {
     console.error('Error creating user:', error);
@@ -379,6 +479,15 @@ export function getUserByPhone(phone: string): any | undefined {
   const db = getDatabase();
   const stmt = db.prepare('SELECT * FROM users WHERE phone = ?');
   return stmt.get(phone);
+}
+
+export function getUserById(id: number): any | undefined {
+  const db = getDatabase();
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+}
+
+export function verifyUserPassword(password: string, passwordHash: string): boolean {
+  return bcrypt.compareSync(password, passwordHash);
 }
 
 export function getAllUsers(): any[] {

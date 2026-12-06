@@ -242,9 +242,12 @@ export default function App() {
 
   // Remove empty persistence effects - they only waste CPU cycles
   // Fetch quotes from server ledger
-  const fetchQuotesFromServer = async () => {
+  const fetchQuotesFromServer = useCallback(async () => {
     try {
       const res = await fetch('/api/quotes');
+      if (!res.ok) {
+        throw new Error(`Quote request failed with status ${res.status}`);
+      }
       const data = await res.json();
       if (data && data.quotes) {
         setQuotesList(data.quotes);
@@ -254,7 +257,7 @@ export default function App() {
     } finally {
       setIsLoadingQuotes(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     const DEFAULT_PRODUCT_IDS = ['teh-dd20', 'teh-id20', 'teh-cs1800', 'teh-js750', 'teh-ac50', 'teh-rh40'];
@@ -287,7 +290,46 @@ export default function App() {
       }
     }
 
-    fetchQuotesFromServer();
+  }, []);
+
+  useEffect(() => {
+    if (currentUser?.role === 'admin') {
+      void fetchQuotesFromServer();
+    } else {
+      setQuotesList([]);
+      setIsLoadingQuotes(false);
+    }
+  }, [currentUser, fetchQuotesFromServer]);
+
+  useEffect(() => {
+    let active = true;
+
+    fetch('/api/users/session')
+      .then(async (response) => {
+        if (!active) return;
+        if (!response.ok) {
+          if (response.status === 401 || response.status === 404) {
+            localStorage.removeItem('teh_current_user');
+            setCurrentUser(null);
+            setIsAdminMode(false);
+          }
+          return;
+        }
+
+        const data = await response.json();
+        if (active && data.user) {
+          setCurrentUser(data.user);
+          localStorage.setItem('teh_current_user', JSON.stringify(data.user));
+          setIsAdminMode(data.user.role === 'admin');
+        }
+      })
+      .catch((error) => {
+        console.error('Failed to validate the current session:', error);
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   // RFQ quantity updates
@@ -470,6 +512,21 @@ export default function App() {
 
   const navigateTo = useCallback((tab: string) => {
     setActiveMainTab(tab);
+    setMobileMenuOpen(false);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      const response = await fetch('/api/users/logout', { method: 'POST' });
+      if (!response.ok) {
+        throw new Error(`Logout request failed with status ${response.status}`);
+      }
+    } catch (error) {
+      console.error('Failed to clear the server session:', error);
+    }
+    localStorage.removeItem('teh_current_user');
+    setCurrentUser(null);
+    setIsAdminMode(false);
     setMobileMenuOpen(false);
   }, []);
 
@@ -667,11 +724,7 @@ export default function App() {
                   </span>
                 </div>
                 <button
-                  onClick={() => {
-                    localStorage.removeItem('teh_current_user');
-                    setCurrentUser(null);
-                    setIsAdminMode(false);
-                  }}
+                  onClick={handleLogout}
                   className="text-[9px] bg-stone-100 hover:bg-[#E51E25] text-stone-600 hover:text-white px-2 py-1.5 rounded-lg font-bold uppercase transition-all"
                 >
                   {t('logout')}
@@ -792,12 +845,7 @@ export default function App() {
               )}
               {currentUser && (
                 <button
-                  onClick={() => {
-                    localStorage.removeItem('teh_current_user');
-                    setCurrentUser(null);
-                    setIsAdminMode(false);
-                    setMobileMenuOpen(false);
-                  }}
+                  onClick={handleLogout}
                   className="block w-full text-left px-2 py-2.5 text-sm text-stone-500"
                 >
                   {t('logout')} ({currentUser.name})
