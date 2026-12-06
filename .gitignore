@@ -13,3 +13,4 @@ coverage/
 *.db-wal
 *.sqlite
 *.sqlite3
+.neon

@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './database/load-env.js';
 import express, { NextFunction, Request, RequestHandler, Response } from 'express';
 import fs from 'fs';
 import os from 'os';
