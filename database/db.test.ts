@@ -8,6 +8,7 @@ import path from 'node:path';
 
 const originalDbPath = process.env.DB_PATH;
 const originalDatabaseUrl = process.env.DATABASE_URL;
+const originalDatabaseUrlUnpooled = process.env.DATABASE_URL_UNPOOLED;
 const testDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'teh-db-test-'));
 const targetPath = path.join(testDirectory, 'target.db');
 const sourcePath = path.join(testDirectory, 'source.db');
@@ -27,6 +28,11 @@ after(async () => {
     delete process.env.DATABASE_URL;
   } else {
     process.env.DATABASE_URL = originalDatabaseUrl;
+  }
+  if (originalDatabaseUrlUnpooled === undefined) {
+    delete process.env.DATABASE_URL_UNPOOLED;
+  } else {
+    process.env.DATABASE_URL_UNPOOLED = originalDatabaseUrlUnpooled;
   }
   fs.rmSync(testDirectory, { recursive: true, force: true });
 });
@@ -124,14 +130,25 @@ test('imports SQLite data into the PostgreSQL adapter', async () => {
 test('requires a TLS PostgreSQL URL instead of ephemeral production storage', async () => {
   await database.closeDatabase();
   const originalNodeEnv = process.env.NODE_ENV;
+  const originalDatabaseUrlUnpooled = process.env.DATABASE_URL_UNPOOLED;
   process.env.NODE_ENV = 'production';
   delete process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL_UNPOOLED;
 
-  await assert.rejects(database.initializeDatabase(), /DATABASE_URL must be configured for production/i);
+  await assert.rejects(database.initializeDatabase(), /DATABASE_URL or DATABASE_URL_UNPOOLED must be configured for production/i);
 
   process.env.DATABASE_URL = 'postgresql://user:password@localhost/database?sslmode=disable';
   await assert.rejects(database.initializeDatabase(), /DATABASE_URL must require TLS/i);
 
+  delete process.env.DATABASE_URL;
+  process.env.DATABASE_URL_UNPOOLED = 'postgresql://user:password@localhost/database?sslmode=disable';
+  await assert.rejects(database.initializeDatabase(), /DATABASE_URL_UNPOOLED must require TLS/i);
+
+  if (originalDatabaseUrlUnpooled === undefined) {
+    delete process.env.DATABASE_URL_UNPOOLED;
+  } else {
+    process.env.DATABASE_URL_UNPOOLED = originalDatabaseUrlUnpooled;
+  }
   if (originalNodeEnv === undefined) {
     delete process.env.NODE_ENV;
   } else {

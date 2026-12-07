@@ -145,10 +145,13 @@ export async function initializeDatabase(poolOverride?: Pool): Promise<void> {
   if (poolOverride) {
     postgresPool = poolOverride;
   } else {
-    const databaseUrl = process.env.DATABASE_URL?.trim();
+    const configuredDatabaseUrl = process.env.DATABASE_URL?.trim();
+    const databaseUrl = configuredDatabaseUrl
+      || (process.env.NODE_ENV === 'production' ? process.env.DATABASE_URL_UNPOOLED?.trim() : undefined);
+    const databaseUrlVariable = configuredDatabaseUrl ? 'DATABASE_URL' : 'DATABASE_URL_UNPOOLED';
     if (!databaseUrl) {
       if (process.env.NODE_ENV === 'production') {
-        throw new Error('DATABASE_URL must be configured for production; refusing to use ephemeral local SQLite storage.');
+        throw new Error('DATABASE_URL or DATABASE_URL_UNPOOLED must be configured for production; refusing to use ephemeral local SQLite storage.');
       }
       initializeSqliteDatabase();
       await hashLegacyPasswords();
@@ -157,13 +160,13 @@ export async function initializeDatabase(poolOverride?: Pool): Promise<void> {
 
     const parsedUrl = new URL(databaseUrl);
     if (!['postgres:', 'postgresql:'].includes(parsedUrl.protocol)) {
-      throw new Error('DATABASE_URL must use PostgreSQL.');
+      throw new Error(`${databaseUrlVariable} must use PostgreSQL.`);
     }
     const sslMode = parsedUrl.searchParams.get('sslmode')?.toLowerCase();
     if (!sslMode) {
       parsedUrl.searchParams.set('sslmode', 'require');
     } else if (!['require', 'verify-ca', 'verify-full'].includes(sslMode)) {
-      throw new Error('DATABASE_URL must require TLS.');
+      throw new Error(`${databaseUrlVariable} must require TLS.`);
     }
 
     postgresPool = new Pool({

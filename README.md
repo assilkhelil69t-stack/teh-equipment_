@@ -29,7 +29,7 @@ npm run lint
 
 - `PORT` sets the server port (default: `3000`).
 - `DB_PATH` overrides the SQLite database location.
-- `DATABASE_URL` selects a hosted PostgreSQL database; leave it unset in development to use local SQLite. The Neon CLI writes its connection string to `.env.local`.
+- `DATABASE_URL` selects a hosted PostgreSQL database; in production only, `DATABASE_URL_UNPOOLED` is a fallback when `DATABASE_URL` is blank. Leave `DATABASE_URL` unset in development to use local SQLite. The Neon CLI writes its connection string to `.env.local`.
 - `GEMINI_API_KEY` enables Gemini-powered recommendations.
 
 Do not commit credentials or production customer data. Configure and secure administrative access before deploying this app for real users.
