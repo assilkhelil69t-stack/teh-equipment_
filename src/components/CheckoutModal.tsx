@@ -14,45 +14,36 @@ export default function CheckoutModal({ item, onClose, onSuccess }: CheckoutModa
   const [address, setAddress] = useState('');
   const [corporatePhone, setCorporatePhone] = useState('');
   const [poNumber, setPoNumber] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<'credit' | 'invoice'>('credit');
-  const [cardNum, setCardNum] = useState('');
+  const [paymentError, setPaymentError] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [stepMsg, setStepMsg] = useState('');
   const [receipt, setReceipt] = useState<any | null>(null);
 
   if (!item) return null;
 
-  const handlePurchase = (e: React.FormEvent) => {
+  const handlePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!address || !corporatePhone) {
-      alert(t('enterShippingAddress'));
+    setPaymentError('');
+    if (!address.trim() || !corporatePhone.trim()) {
+      setPaymentError(t('enterShippingAddress'));
       return;
     }
 
     setIsProcessing(true);
-    setStepMsg(t('establishingConnection'));
-
-    setTimeout(() => {
-      setStepMsg(t('verifyingCredit'));
-      setTimeout(() => {
-        setStepMsg(t('authorizingProcurement'));
-        setTimeout(() => {
-          const generatedReceipt = {
-            invoiceId: `INV-${Math.floor(100000 + Math.random() * 900000)}`,
-            transactionToken: `TXN-${Math.random().toString(36).substring(3, 11).toUpperCase()}`,
-            dispatchDate: new Date(Date.now() + 24 * 60 * 60 * 1000).toLocaleDateString(language === 'fr' ? 'fr-FR' : 'en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
-            itemName: item.name,
-            itemPrice: item.price,
-            shippingAddress: address,
-            paymentType: paymentMethod === 'credit' ? t('corporateCreditCard') : t('accountsReceivableInvoice'),
-            trackingNumber: `GB-${Math.floor(100000000 + Math.random() * 900000000)}-TEH`
-          };
-          setReceipt(generatedReceipt);
-          setIsProcessing(false);
-          onSuccess(generatedReceipt);
-        }, 1200);
-      }, 1200);
-    }, 1000);
+    setStepMsg('Creating secure Konnect checkout…');
+    try {
+      const response = await fetch('/api/payments/konnect/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productId: item.id, shippingAddress: address.trim(), phone: corporatePhone.trim() }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.payUrl) throw new Error(data.error || 'Could not start payment.');
+      window.location.assign(data.payUrl);
+    } catch (error) {
+      setPaymentError(error instanceof Error ? error.message : 'Could not start payment.');
+      setIsProcessing(false);
+    }
   };
 
   return (
@@ -215,62 +206,13 @@ export default function CheckoutModal({ item, onClose, onSuccess }: CheckoutModa
                 />
               </div>
 
-              {/* Toggle secure billing account */}
-              <div className="space-y-1.5">
-                <label className="text-[9px] font-mono text-stone-500 uppercase tracking-widest block font-bold">
-                  {t('routingBillingMethod')}
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => { setPaymentMethod('credit'); }}
-                    disabled={isProcessing}
-                    className={`py-2 px-3 rounded border text-xs font-mono font-bold transition-all ${paymentMethod === 'credit' ? 'bg-stone-900 text-white border-stone-900' : 'bg-white text-stone-600 border-stone-300 hover:border-stone-400'}`}
-                  >
-                    {t('b2bInvoicePOAccount')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setPaymentMethod('invoice'); }}
-                    disabled={isProcessing}
-                    className={`py-2 px-3 rounded border text-xs font-mono font-bold transition-all ${paymentMethod === 'invoice' ? 'bg-stone-900 text-white border-stone-900' : 'bg-white text-stone-600 border-stone-300 hover:border-stone-400'}`}
-                  >
-                    {t('corporateCreditCardOption')}
-                  </button>
-                </div>
+              <div className="rounded-xl border border-stone-200 bg-[#FAF9F5] p-4">
+                <p className="text-xs font-semibold text-stone-800">Secure payment with Konnect</p>
+                <p className="mt-1 text-[11px] leading-relaxed text-stone-500">You’ll complete payment on Konnect’s hosted checkout. Card details are never entered on this site.</p>
               </div>
-
-              {paymentMethod === 'invoice' ? (
-                <div className="space-y-1 animate-fade-in">
-                  <label className="text-[9px] font-mono text-stone-500 uppercase tracking-widest block font-bold">
-                    {t('creditCardNumber')}
-                  </label>
-                  <input 
-                    type="text"
-                    required
-                    placeholder="•••• •••• •••• ••••"
-                    value={cardNum}
-                    onChange={(e) => setCardNum(e.target.value)}
-                    disabled={isProcessing}
-                    className="w-full bg-white text-xs border border-stone-300 rounded px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-[#E51E25] focus:border-[#E51E25] transition-all"
-                  />
-                </div>
-              ) : (
-                <div className="space-y-1 animate-fade-in">
-                  <label className="text-[9px] font-mono text-stone-500 uppercase tracking-widest block font-bold">
-                    {t('purchaseOrderIdentifier')}
-                  </label>
-                  <input 
-                    type="text"
-                    placeholder="e.g. PO-771B-PARIS"
-                    value={poNumber}
-                    onChange={(e) => setPoNumber(e.target.value)}
-                    disabled={isProcessing}
-                    className="w-full bg-white text-xs border border-stone-300 rounded px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-[#E51E25] focus:border-[#E51E25] transition-all font-mono"
-                  />
-                </div>
-              )}
             </div>
+
+            {paymentError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{paymentError}</p>}
 
             {isProcessing ? (
               <div className="py-6 space-y-4 text-center">
@@ -290,10 +232,8 @@ export default function CheckoutModal({ item, onClose, onSuccess }: CheckoutModa
                   {t('authorizeImmediateProcurement')}
                 </button>
                 <div className="flex items-center justify-center gap-1 text-[10px] text-stone-400">
-                  <Clock className="w-3.5 h-3.5" />
-                  <span>
-                    {t('shipsIn24Hours')}
-                  </span>
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Payment is confirmed by Konnect before order status changes.</span>
                 </div>
               </div>
             )}

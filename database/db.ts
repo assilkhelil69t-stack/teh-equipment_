@@ -108,6 +108,13 @@ function initializeSqliteDatabase(): void {
     addColumnIfMissing('users', 'phone', 'TEXT');
     addColumnIfMissing('products', 'is_offer', 'INTEGER DEFAULT 0');
     addColumnIfMissing('offers', 'image', 'TEXT');
+    addColumnIfMissing('quotes', 'user_id', 'INTEGER');
+    database.exec(`CREATE TABLE IF NOT EXISTS orders (
+      id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, product_id TEXT NOT NULL,
+      payment_ref TEXT UNIQUE, amount INTEGER NOT NULL, currency TEXT NOT NULL DEFAULT 'TND',
+      status TEXT NOT NULL DEFAULT 'pending', details TEXT NOT NULL DEFAULT '{}',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )`);
 
     const quotesTableExists = database.prepare(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'quotes'",
@@ -178,6 +185,13 @@ export async function initializeDatabase(poolOverride?: Pool): Promise<void> {
   }
 
   await getPostgresPool().query(fs.readFileSync(POSTGRES_SCHEMA_PATH, 'utf8'));
+  await getPostgresPool().query('ALTER TABLE quotes ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id)');
+  await getPostgresPool().query(`CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), product_id TEXT NOT NULL REFERENCES products(id),
+    payment_ref TEXT UNIQUE, amount INTEGER NOT NULL, currency TEXT NOT NULL DEFAULT 'TND',
+    status TEXT NOT NULL DEFAULT 'pending', details TEXT NOT NULL DEFAULT '{}',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`);
   await hashLegacyPasswords();
   console.log('Connected to PostgreSQL database.');
 }
@@ -723,8 +737,42 @@ export async function deleteSubcategory(id: number): Promise<boolean> {
   }
 }
 
-export async function getAllQuotes(): Promise<any[]> {
-  const rows = await queryRows('SELECT * FROM quotes ORDER BY submitted_at DESC');
+export async function createOrder(order: { id: string; userId: number; productId: string; amount: number; details: Record<string, unknown> }): Promise<boolean> {
+  try {
+    await execute('INSERT INTO orders (id, user_id, product_id, amount, details) VALUES (?, ?, ?, ?, ?)', [order.id, order.userId, order.productId, order.amount, JSON.stringify(order.details)]);
+    return true;
+  } catch (error) { console.error('Error creating order:', error); return false; }
+}
+
+export async function updateOrderPayment(id: string, paymentRef: string): Promise<boolean> {
+  try { return (await execute("UPDATE orders SET payment_ref = ?, status = 'payment_pending', updated_at = CURRENT_TIMESTAMP WHERE id = ?", [paymentRef, id])) > 0; }
+  catch (error) { console.error('Error updating order payment:', error); return false; }
+}
+
+export async function updateOrderStatusByPaymentRef(paymentRef: string, status: string): Promise<boolean> {
+  try { return (await execute('UPDATE orders SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE payment_ref = ?', [status, paymentRef])) > 0; }
+  catch (error) { console.error('Error updating payment status:', error); return false; }
+}
+
+export async function getOrderById(id: string, userId?: number): Promise<any | undefined> {
+  const row = userId === undefined ? await queryOne('SELECT * FROM orders WHERE id = ?', [id]) : await queryOne('SELECT * FROM orders WHERE id = ? AND user_id = ?', [id, userId]);
+  return row ? { ...row, details: JSON.parse(row.details || '{}') } : undefined;
+}
+
+export async function getAllOrders(): Promise<any[]> {
+  const rows = await queryRows('SELECT orders.*, users.name AS customer_name, users.email AS customer_email FROM orders LEFT JOIN users ON orders.user_id = users.id ORDER BY orders.created_at DESC');
+  return rows.map(row => ({ ...row, details: JSON.parse(row.details || '{}') }));
+}
+
+export async function updateOrderStatus(id: string, status: string): Promise<boolean> {
+  try { return (await execute('UPDATE orders SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [status, id])) > 0; }
+  catch (error) { console.error('Error updating order status:', error); return false; }
+}
+
+export async function getAllQuotes(userId?: number): Promise<any[]> {
+  const rows = userId === undefined
+    ? await queryRows('SELECT * FROM quotes ORDER BY submitted_at DESC')
+    : await queryRows('SELECT * FROM quotes WHERE user_id = ? ORDER BY submitted_at DESC', [userId]);
   return rows.map((row) => ({
     id: row.id,
     companyName: row.company_name,
@@ -741,6 +789,11 @@ export async function getAllQuotes(): Promise<any[]> {
     estimatedPricingRange: row.estimated_pricing_range,
     specialistNotes: row.specialist_notes,
   }));
+}
+
+export async function updateQuoteStatus(id: string, status: string): Promise<boolean> {
+  try { return (await execute('UPDATE quotes SET status = ? WHERE id = ?', [status, id])) > 0; }
+  catch (error) { console.error('Error updating RFQ status:', error); return false; }
 }
 
 export async function createQuote(quote: {

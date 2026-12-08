@@ -20,6 +20,7 @@ interface AdminTabProps {
   onDeleteMessage?: (id: string) => void;
   quotes?: any[];
   onDeleteQuote?: (id: string) => void;
+  onUpdateQuoteStatus?: (id: string, status: string) => Promise<void>;
 }
 
 type AdminSection = 'categories' | 'category-detail' | 'products' | 'offers' | 'messages' | 'quotes';
@@ -39,7 +40,8 @@ export default function AdminTab({
   onToggleMessageRead,
   onDeleteMessage,
   quotes = [],
-  onDeleteQuote
+  onDeleteQuote,
+  onUpdateQuoteStatus
 }: AdminTabProps) {
   const { language, t } = useLanguage();
 
@@ -288,6 +290,15 @@ export default function AdminTab({
       alert('Please select a product');
       return;
     }
+    if (offers.some(offer => String(offer.product_id ?? offer.productId) === String(newOfferProduct))) {
+      alert('This product already has an active offer. Remove the existing offer first.');
+      return;
+    }
+    const discount = Number(newOfferDiscount);
+    if (!Number.isInteger(discount) || discount < 1 || discount > 99) {
+      alert('Discount must be a whole number between 1 and 99.');
+      return;
+    }
     
     try {
       const response = await fetch('/api/offers', {
@@ -295,7 +306,7 @@ export default function AdminTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
           productId: newOfferProduct, 
-          discountPercentage: parseInt(newOfferDiscount) 
+          discountPercentage: discount 
         })
       });
       
@@ -1051,7 +1062,16 @@ export default function AdminTab({
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className={`text-[10px] font-semibold px-2.5 py-1 rounded-full tracking-wide ${
+                          {onUpdateQuoteStatus ? (
+                            <select
+                              aria-label={`Update RFQ ${quote.id} status`}
+                              value={quote.status}
+                              onChange={event => void onUpdateQuoteStatus(quote.id, event.target.value)}
+                              className="max-w-48 rounded-full border border-stone-200 bg-white px-2.5 py-1 text-[10px] font-semibold text-stone-700"
+                            >
+                              {['Received', 'Under review', 'Proposal sent', 'Approved', 'In progress', 'Fulfilled', 'Declined'].map(status => <option key={status} value={status}>{status}</option>)}
+                            </select>
+                          ) : <span className={`text-[10px] font-semibold px-2.5 py-1 rounded-full tracking-wide ${
                             quote.status === 'Dispatched (Courier Tracked)' 
                               ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' 
                               : quote.status === 'Formal Proposal Sent'
@@ -1060,6 +1080,7 @@ export default function AdminTab({
                           }`}>
                             {quote.status}
                           </span>
+                          }
                           {onDeleteQuote && (
                             <button
                               onClick={() => {

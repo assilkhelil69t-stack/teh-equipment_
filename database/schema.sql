@@ -82,7 +82,21 @@ CREATE TABLE IF NOT EXISTS quotes (
   submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   custom_engineering_support INTEGER DEFAULT 0,
   estimated_pricing_range TEXT DEFAULT '',
-  specialist_notes TEXT DEFAULT ''
+  specialist_notes TEXT DEFAULT '',
+  user_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  product_id TEXT NOT NULL,
+  payment_ref TEXT UNIQUE,
+  amount INTEGER NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'TND',
+  status TEXT NOT NULL DEFAULT 'pending',
+  details TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Create indexes for better performance
