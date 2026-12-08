@@ -461,7 +461,11 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
                     <TurnstileWidget
                       key={captchaWidgetKey}
                       onVerify={(token) => { setCaptchaToken(token); setError(null); }}
-                      onExpire={() => { setCaptchaToken(''); setCaptchaWidgetKey(key => key + 1); }}
+                      onExpire={() => setCaptchaToken('')}
+                      onError={() => {
+                        setCaptchaToken('');
+                        setError('CAPTCHA failed to load. Check the allowed hostname and try again.');
+                      }}
                     />
                   </div>
                    <button
@@ -562,28 +566,23 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
 
       {/* Frame footer with Contacts details as requested */}
       <footer className="bg-[#111110] border-t border-stone-950 pt-10 pb-8 select-none text-stone-450">
-        
-        {/* contacts in the foot */}
         <div className="max-w-7xl mx-auto px-6 grid grid-cols-1 md:grid-cols-3 gap-8 text-left text-stone-500 font-mono text-[9px] uppercase tracking-widest pb-8 border-b border-stone-900/60 mb-6">
           <div className="space-y-2">
-            <span className="block text-stone-450 font-bold tracking-widest text-[10px] text-[#E51E25]">— CONTACT HOTLINES DIRECT</span>
-            <p className="normal-case text-stone-400 font-sans text-[11px]">English Line: <strong className="font-semibold text-stone-300">+44 20 7946 0192</strong></p>
-            <p className="normal-case text-stone-400 font-sans text-[11px]">French Line: <strong className="font-semibold text-stone-300">+33 1 42 27 78 90</strong></p>
+            <span className="block text-stone-450 font-bold tracking-widest text-[10px] text-[#E51E25]">Contact</span>
+            <p className="normal-case text-stone-400 font-sans text-[11px]">+216 23 410 815 &amp; 26 410 815</p>
           </div>
           <div className="space-y-2">
-            <span className="block text-stone-450 font-bold tracking-widest text-[10px] text-[#E51E25]">— CORRESPONDENCE DEPOT</span>
-            <p className="normal-case text-stone-400 font-sans text-[11px]">Primary Dispatch: <span className="text-stone-300">priority.clearance@teh-equipments.com</span></p>
-            <p className="normal-case text-stone-400 font-sans text-[11px]">Customer Protection: <span className="text-stone-300">shield.warranty@teh-equipments.com</span></p>
+            <span className="block text-stone-450 font-bold tracking-widest text-[10px] text-[#E51E25]">Email</span>
+            <p className="normal-case text-stone-400 font-sans text-[11px]">contact@teh-equipments.com</p>
           </div>
           <div className="space-y-2">
-            <span className="block text-stone-450 font-bold tracking-widest text-[10px] text-[#E51E25]">— LOGISTICS CHASSIS STATIONS</span>
-            <p className="normal-case text-stone-400 font-sans text-[11px]">Sovereign Terminal Wharf 18, London E14, UK</p>
-            <p className="normal-case text-stone-400 font-sans text-[11px]">B2B Depot Zone 12, Rue de la Paix, Paris, FR</p>
+            <span className="block text-stone-450 font-bold tracking-widest text-[10px] text-[#E51E25]">Location</span>
+            <p className="normal-case text-stone-400 font-sans text-[11px]">Wed El Far, Cité La Coline, Hammamet 8050, Tunisie</p>
           </div>
         </div>
 
         <div className="text-center text-stone-600 font-mono text-[9px] uppercase tracking-widest">
-          <p>&copy; {new Date().getFullYear()} TEH Professional Tools & Equipments. Fully sovereign secure clearance.</p>
+          <p>&copy; {new Date().getFullYear()} TEH Professional Tools &amp; Equipment.</p>
         </div>
       </footer>
 
