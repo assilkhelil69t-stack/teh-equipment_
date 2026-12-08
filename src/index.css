@@ -88,6 +88,18 @@
 
   /* ===== OFFERS SECTION PREMIUM STYLES ===== */
 
+  /* Offers enter with a short stagger while respecting reduced-motion settings. */
+  .offer-card-enter {
+    animation: offerCardEnter 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+  @keyframes offerCardEnter {
+    from { opacity: 0; transform: translateY(18px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .offer-card-enter { animation: none; }
+  }
+
   /* Pulsing discount badge - optimized with will-change */
   .offers-discount-pulse {
     animation: discountPulse 3s ease-in-out infinite;

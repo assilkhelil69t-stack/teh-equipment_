@@ -17,7 +17,8 @@ import {
   Search,
   Menu,
   ChevronDown,
-  Zap
+  Zap,
+  Package
 } from 'lucide-react';
 import { Product } from './data/products';
 import ProductImage from './components/ProductImage';
@@ -442,31 +443,46 @@ export default function App() {
     setSupportTickets([newT, ...supportTickets]);
   };
 
-  // Checkout purchase simulator complete handle
-  const handleCheckoutSuccess = (receipt: any) => {
+  const handleCheckoutSuccess = () => {
     setCheckoutItem(null);
-    // Render immediate purchase notification card in quotation log as well for sheer interactivity!
-    const syntheticPurchaseQuote = {
-      id: receipt.invoiceId,
-      companyName: "Direct B2B Procurement Clear",
-      contactPerson: "Verified Accounts Holder",
-      email: receipt.shippingAddress,
-      phone: receipt.trackingNumber,
-      projectType: "Direct Buy Outfitting",
-      timeline: "Aproved",
-      notes: `Purchased Item: "${receipt.itemName}" for ${receipt.itemPrice} under secure clearance code ${receipt.transactionToken}. Shipment Dispatch set for tomorrow!`,
-      items: [{ productName: receipt.itemName, productCode: "ACQ-SECURE", quantity: 1 }],
-      status: "Dispatched (Courier Tracked)",
-      submittedAt: new Date().toISOString(),
-      customEngineeringSupport: false,
-      estimatedPricingRange: receipt.itemPrice
-    };
-    setQuotesList(prev => [syntheticPurchaseQuote, ...prev]);
   };
+
+  const [trackedOrder, setTrackedOrder] = useState<any | null>(null);
+  const [orderTrackingError, setOrderTrackingError] = useState('');
+  const [orderTrackingLoading, setOrderTrackingLoading] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const orderId = params.get('payment_order');
+    if (!orderId) return;
+    setOrderTrackingLoading(true);
+    fetch(`/api/orders/${encodeURIComponent(orderId)}`)
+      .then(async response => {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Unable to load order status.');
+        setTrackedOrder(data.order);
+        window.history.replaceState({}, '', `${window.location.pathname}${window.location.hash}`);
+      })
+      .catch(error => setOrderTrackingError(error.message || 'Unable to load order status.'))
+      .finally(() => setOrderTrackingLoading(false));
+  }, []);
+
+  // Offer products are displayed only in the exclusive-offers section.
+  const offerProductIds = useMemo(
+    () => new Set(offers.map(offer => String(offer.product_id ?? offer.productId ?? ''))),
+    [offers],
+  );
+  const regularCatalogProducts = useMemo(
+    () => catalogProducts.filter(product => {
+      const isOffer = (product as any).is_offer === true || (product as any).is_offer === 1 || (product as any).is_offer === '1';
+      return !isOffer && !offerProductIds.has(String(product.id));
+    }),
+    [catalogProducts, offerProductIds],
+  );
 
   // Compute filtered search list (memoized for performance)
   const filteredProducts = useMemo(() => {
-    return catalogProducts.filter(p => {
+    return regularCatalogProducts.filter(p => {
       const matchesCategory = selectedCategory === 'All' || p.category === selectedCategory;
       const matchesSubcategory = selectedSubcategory === 'All' || (p as any).sub_category === selectedSubcategory || p.subCategory === selectedSubcategory;
       const matchesSearch = p.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -485,20 +501,20 @@ export default function App() {
 
       return matchesCategory && matchesSubcategory && matchesSearch && matchesPrice;
     });
-  }, [catalogProducts, selectedCategory, selectedSubcategory, searchTerm, minPrice, maxPrice]);
+  }, [regularCatalogProducts, selectedCategory, selectedSubcategory, searchTerm, minPrice, maxPrice]);
 
   // Memoize search dropdown results
   const searchResults = useMemo(() => {
     if (searchTerm.length === 0) return [];
     const searchLower = searchTerm.toLowerCase();
-    return catalogProducts
+    return regularCatalogProducts
       .filter(p =>
         p.name.toLowerCase().includes(searchLower) ||
         p.code.toLowerCase().includes(searchLower) ||
         p.category.toLowerCase().includes(searchLower)
       )
       .slice(0, 8);
-  }, [catalogProducts, searchTerm]);
+  }, [regularCatalogProducts, searchTerm]);
 
   // Memoize category products for "All" view
   const categoryProductsMap = useMemo(() => {
@@ -634,7 +650,7 @@ export default function App() {
                         )}
                       </button>
                     ))}
-                  {catalogProducts.filter(p =>
+                  {regularCatalogProducts.filter(p =>
                     p.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
                     p.code.toLowerCase().includes(searchTerm.toLowerCase()) ||
                     p.category.toLowerCase().includes(searchTerm.toLowerCase())
@@ -919,69 +935,78 @@ export default function App() {
             </div>
           </section>
 
-          {/* SPECIAL OFFERS SECTION — Clean & Professional */}
-          <section className="bg-[#FAF9F5] py-12 sm:py-16">
-            <div className="max-w-7xl mx-auto px-4 sm:px-6">
+          {/* SPECIAL OFFERS SECTION */}
+          <section className="relative overflow-hidden bg-[#F1EEE7] py-12 text-stone-900 sm:py-16">
+            <div className="pointer-events-none absolute inset-x-0 top-0 h-2 bg-gradient-to-r from-[#E51E25] via-[#C8A84E] to-[#E51E25]" />
+            <div className="relative z-10 mx-auto max-w-7xl px-4 sm:px-6">
               {/* Section header */}
-              <div className="mb-10 sm:mb-12">
-                <div className="flex items-center gap-3 mb-4">
-                  <div className="h-px flex-1 bg-stone-300"></div>
-                  <span className="text-[#E51E25] text-xs font-bold uppercase tracking-[0.2em]">{t('limitedTimeOffers')}</span>
-                  <div className="h-px flex-1 bg-stone-300"></div>
-                </div>
-                
-                <h2 className="font-serif text-2xl sm:text-3xl font-medium text-stone-900 text-center mb-3">
-                  {t('exclusiveDeals')}
-                </h2>
-                <p className="text-stone-500 text-sm text-center max-w-2xl mx-auto">
+              <div className="relative mb-8 overflow-hidden rounded-2xl bg-gradient-to-r from-[#1C1C1A] to-[#2B2B28] px-6 py-7 text-center shadow-lg shadow-stone-900/10 sm:mb-10 sm:px-10 sm:py-9">
+                <div className="pointer-events-none absolute -right-10 -top-16 h-48 w-48 rounded-full border border-white/10" />
+                <div className="pointer-events-none absolute -right-3 -top-9 h-32 w-32 rounded-full border border-[#E51E25]/35" />
+                <div className="relative z-10">
+                  <span className="mb-3 inline-flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-[#E51E25] sm:text-xs">
+                    <span className="h-px w-7 bg-[#E51E25]" />
+                    {t('limitedTimeOffers')}
+                    <span className="h-px w-7 bg-[#E51E25]" />
+                  </span>
+                  <h2 className="font-serif text-3xl font-medium tracking-wide text-white sm:text-4xl">
+                    {t('exclusiveDeals')}
+                  </h2>
+                  <div className="mx-auto my-3 h-0.5 w-14 rounded-full bg-[#E51E25]" />
+                  <p className="mx-auto max-w-xl text-sm leading-relaxed text-stone-300 sm:text-base">
                   Premium equipment at special prices. Limited availability.
-                </p>
+                  </p>
+                </div>
               </div>
 
               {offers.length > 0 ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                  {offers.map((offer) => (
+                <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 sm:gap-6 lg:grid-cols-3">
+                  {offers.map((offer, index) => (
                     <div
                       key={offer.id}
-                      className="group bg-white rounded-xl border border-stone-200 overflow-hidden hover:border-[#E51E25] hover:shadow-lg transition-all duration-300"
+                      style={{ animationDelay: `${index * 110}ms` }}
+                      className="group offer-card-enter offer-card-shine relative overflow-hidden rounded-xl border border-stone-700 bg-gradient-to-b from-[#2B2B28] to-[#1C1C1A] text-white shadow-[0_12px_32px_-20px_rgba(28,28,26,0.45)] transition-all duration-300 hover:-translate-y-1.5 hover:border-[#E51E25]/70 hover:shadow-[0_20px_38px_-20px_rgba(28,28,26,0.5)]"
                     >
                       {/* Card image */}
-                      <div className="relative h-48 bg-stone-100 overflow-hidden">
+                      <div className="relative h-56 overflow-hidden bg-gradient-to-br from-stone-50 via-stone-100 to-stone-200 sm:h-60">
                         {offer.image ? (
                           <img 
                             src={offer.image} 
                             alt={offer.name} 
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" 
+                            className="h-full w-full object-contain p-3 transition-transform duration-700 group-hover:scale-105" 
                           />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-stone-100 to-stone-200">
                             <span className="text-4xl text-stone-400">🏷️</span>
                           </div>
                         )}
-                        
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-stone-950/35 via-transparent to-stone-950/5" />
+                        <span className="absolute bottom-3 left-4 rounded-full border border-white/30 bg-stone-950/55 px-3 py-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-white backdrop-blur-sm">{t('exclusiveDeals')}</span>
                         {/* Discount badge */}
                         {offer.discount_percentage && (
-                          <div className="absolute top-3 right-3 bg-[#E51E25] text-white text-xs font-bold px-2.5 py-1 rounded-md">
+                          <div className="absolute right-3 top-3 rounded-full bg-[#E51E25] px-3 py-1.5 text-xs font-bold text-white shadow-lg shadow-[#E51E25]/20">
                             -{offer.discount_percentage}%
                           </div>
                         )}
                       </div>
 
                       {/* Card content */}
-                      <div className="p-5">
+                      <div className="relative p-5 sm:p-6">
+                        <div aria-hidden="true" className="pointer-events-none absolute -right-5 -top-7 h-28 w-28 rounded-full border border-white/[0.07]" />
+                        <div aria-hidden="true" className="pointer-events-none absolute right-0 top-0 h-16 w-16 rounded-full border border-[#E51E25]/20" />
                         {offer.category && (
-                          <p className="text-xs text-stone-400 uppercase tracking-wider mb-2">{offer.category}</p>
+                          <p className="mb-2 text-[10px] font-bold uppercase tracking-[0.16em] text-[#E51E25]">{offer.category}</p>
                         )}
                         
-                        <h3 className="font-medium text-stone-900 mb-3 line-clamp-2 min-h-[2.5rem]">
+                        <h3 className="mb-3 min-h-[2.8rem] line-clamp-2 font-semibold leading-snug text-white">
                           {offer.name}
                         </h3>
 
                         {/* Price */}
-                        <div className="flex items-baseline gap-2 mb-4">
+                        <div className="mb-5 flex min-h-8 items-baseline gap-2 border-t border-white/10 pt-3">
                           {offer.price && (
                             <>
-                              <span className="text-lg font-bold text-[#E51E25]">
+                              <span className="text-xl font-bold tracking-tight text-[#E51E25]">
                                 {offer.discount_percentage
                                   ? `TND ${(parseFloat(offer.price.replace(/[^0-9.]/g, '')) * (1 - offer.discount_percentage / 100)).toFixed(2)}`
                                   : offer.price}
@@ -995,12 +1020,24 @@ export default function App() {
 
                         {/* CTA Button */}
                         <button
-                          onClick={() => {
-                            setSelectedCategory(offer.category);
-                            setActiveMainTab('catalog');
-                            document.getElementById('catalog-anchor')?.scrollIntoView({ behavior: 'smooth' });
+                          onClick={async () => {
+                            const productId = String(offer.product_id ?? offer.productId ?? '');
+                            let product = catalogProducts.find(item => String(item.id) === productId);
+
+                            if (!product) {
+                              try {
+                                const response = await fetch('/api/catalog');
+                                const data = await response.json();
+                                product = (data.products || []).find((item: Product) => String(item.id) === productId);
+                                if (product) setCatalogProducts(data.products);
+                              } catch (error) {
+                                console.error('Failed to load offer product details:', error);
+                              }
+                            }
+
+                            if (product) setSelectedProductForDetail(product);
                           }}
-                          className="w-full bg-stone-900 hover:bg-[#E51E25] text-white text-xs font-semibold uppercase tracking-wider py-2.5 rounded-lg transition-colors duration-200"
+                          className="w-full rounded-lg bg-[#F1EEE7] py-3 text-xs font-bold uppercase tracking-[0.12em] text-stone-900 transition-all duration-200 hover:bg-[#E51E25] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E51E25] focus-visible:ring-offset-2"
                         >
                           {t('viewDeal')}
                         </button>
@@ -1009,30 +1046,19 @@ export default function App() {
                   ))}
                 </div>
               ) : (
-                <div className="bg-white rounded-xl border border-stone-200 p-8 sm:p-12 text-center max-w-2xl mx-auto">
-                  <div className="w-16 h-16 bg-[#E51E25]/10 rounded-full flex items-center justify-center mx-auto mb-4">
-                    <span className="text-3xl">🏷️</span>
+                <div className="mx-auto flex max-w-3xl items-center gap-5 rounded-xl border border-stone-200 bg-white/80 px-6 py-6 shadow-sm sm:px-8">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#E51E25]/[0.08] text-[#E51E25]">
+                    <Zap className="h-5 w-5" />
                   </div>
-                  
-                  <h3 className="font-serif text-xl font-medium text-stone-900 mb-2">
-                    20% Off All Industrial Equipment
-                  </h3>
-                  
-                  <p className="text-stone-500 text-sm mb-6">
-                    Premium-grade machinery at factory-direct prices. Limited time only.
-                  </p>
-                  
-                  <div className="inline-flex items-center gap-3 bg-stone-50 border border-stone-200 rounded-lg px-4 py-2 mb-6">
-                    <span className="text-xs text-stone-500 uppercase tracking-wider">Code:</span>
-                    <span className="font-mono text-sm font-bold text-stone-900">TEH2024</span>
+                  <div className="min-w-0">
+                    <h3 className="font-serif text-lg font-medium text-stone-900 sm:text-xl">
+                      No exclusive offers right now
+                    </h3>
+                    <p className="mt-1 text-sm leading-relaxed text-stone-500">
+                      New special offers will appear here when they become available.
+                    </p>
                   </div>
-                  
-                  <button
-                    onClick={() => document.getElementById('catalog-anchor')?.scrollIntoView({ behavior: 'smooth' })}
-                    className="bg-stone-900 hover:bg-[#E51E25] text-white text-xs font-semibold uppercase tracking-wider px-6 py-2.5 rounded-lg transition-colors duration-200"
-                  >
-                    {t('shopTheSale')}
-                  </button>
+                  <span className="ml-auto hidden h-10 w-1 shrink-0 rounded-full bg-[#E51E25]/70 sm:block" />
                 </div>
               )}
             </div>
@@ -1048,7 +1074,7 @@ export default function App() {
               
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 sm:gap-6">
                 {categories.map((cat, index) => {
-                  const categoryProducts = catalogProducts.filter(p => p.category === cat);
+                  const categoryProducts = regularCatalogProducts.filter(p => p.category === cat);
                   const categoryImage = categoryImages[cat];
                   
                   return (
@@ -1447,6 +1473,26 @@ export default function App() {
             }}
           />
         </Suspense>
+      )}
+
+      {(orderTrackingLoading || orderTrackingError || trackedOrder) && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 shadow-2xl">
+            <div className="mb-3 flex items-center gap-2">
+              <Package className="h-5 w-5 text-[#E51E25]" />
+              <h2 className="font-serif text-xl font-semibold text-stone-900">Order status</h2>
+            </div>
+            {orderTrackingLoading ? <p className="text-sm text-stone-500">Checking payment with Konnect…</p> : orderTrackingError ? <p role="alert" className="text-sm text-red-700">{orderTrackingError}</p> : (
+              <div className="space-y-2 text-sm text-stone-600">
+                <p>Order <span className="font-mono text-stone-900">{trackedOrder.id}</span></p>
+                <p>Product: <span className="font-medium text-stone-900">{trackedOrder.details?.productName}</span></p>
+                <p>Status: <span className="font-semibold text-[#E51E25]">{trackedOrder.status}</span></p>
+                <p className="text-xs text-stone-500">We verify payment directly with Konnect; the status updates when payment settles.</p>
+              </div>
+            )}
+            <button onClick={() => { setTrackedOrder(null); setOrderTrackingError(''); }} className="mt-5 w-full rounded-lg bg-stone-900 py-2.5 text-sm font-semibold text-white hover:bg-[#E51E25]">Close</button>
+          </div>
+        </div>
       )}
 
       {/* Product Detail Page */}

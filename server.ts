@@ -4,7 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { randomBytes, timingSafeEqual } from 'crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 import rateLimit from 'express-rate-limit';
 import jwt, { JwtPayload } from 'jsonwebtoken';
@@ -37,6 +37,12 @@ import {
   getAllQuotes,
   createQuote,
   deleteQuote,
+  createOrder,
+  updateOrderPayment,
+  updateOrderStatusByPaymentRef,
+  getOrderById,
+  getAllOrders,
+  updateOrderStatus,
   hasDatabaseBeenImported,
   importDatabaseFromPath,
   initializeDatabase
@@ -167,6 +173,20 @@ function getGeminiClient(): GoogleGenAI {
   return aiInstance;
 }
 
+async function validateTurnstileToken(token: unknown, remoteIp?: string): Promise<boolean> {
+  const secret = process.env.TURNSTILE_SECRET_KEY;
+  if (!secret || typeof token !== 'string' || token.length === 0 || token.length > 2048) return false;
+  const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ secret, response: token, ...(remoteIp ? { remoteip: remoteIp } : {}) }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) return false;
+  const result = await response.json() as { success?: boolean };
+  return result.success === true;
+}
+
 async function startServer() {
   await initializeDatabase();
   const configuredSessionSecret = process.env.SESSION_SECRET;
@@ -178,6 +198,110 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '10mb' }));
+  app.get('/api/public-config', (_req: Request, res: Response) => {
+    res.json({ turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || '' });
+  });
+
+  app.post('/api/payments/konnect/checkout', requireAuthenticatedUser, rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
+    const apiKey = process.env.KONNECT_API_KEY;
+    const walletId = process.env.KONNECT_WALLET_ID;
+    if (!apiKey || !walletId) {
+      res.status(503).json({ error: 'Konnect is not configured. Set KONNECT_API_KEY and KONNECT_WALLET_ID.' });
+      return;
+    }
+    const { productId, shippingAddress, phone } = req.body;
+    if (typeof productId !== 'string' || !shippingAddress || !phone) {
+      res.status(400).json({ error: 'Product, shipping address, and phone are required.' });
+      return;
+    }
+    const product = await getProductById(productId);
+    if (!product?.price) {
+      res.status(400).json({ error: 'This product is not available for online payment.' });
+      return;
+    }
+    const numericPrice = Number(String(product.price).replace(/[^0-9.]/g, ''));
+    if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+      res.status(400).json({ error: 'The product price is invalid.' });
+      return;
+    }
+    const amount = Math.round(numericPrice * 1000);
+    const userId = Number(res.locals.authenticatedUser.id);
+    const orderId = randomUUID();
+    if (!await createOrder({ id: orderId, userId, productId, amount, details: { productName: product.name, productCode: product.code, shippingAddress, phone } })) {
+      res.status(500).json({ error: 'Could not create order.' });
+      return;
+    }
+    const appUrl = (process.env.APP_URL || '').replace(/\/$/, '');
+    if (!appUrl || !/^https:\/\//i.test(appUrl) && isProductionEnv) {
+      res.status(503).json({ error: 'Set APP_URL to the public HTTPS site URL.' });
+      return;
+    }
+    const apiBase = process.env.KONNECT_ENV === 'production' ? 'https://api.konnect.network/api/v2' : 'https://api.sandbox.konnect.network/api/v2';
+    const paymentResponse = await fetch(`${apiBase}/payments/init-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+      body: JSON.stringify({
+        receiverWalletId: walletId,
+        token: 'TND',
+        amount,
+        type: 'immediate',
+        description: `TEH order ${orderId}: ${product.name}`,
+        acceptedPaymentMethods: ['wallet', 'bank_card', 'e-DINAR'],
+        checkoutForm: true,
+        addPaymentFeesToAmount: true,
+        phoneNumber: String(phone),
+        email: res.locals.authenticatedUser.email || undefined,
+        orderId,
+        webhook: `${appUrl}/api/payments/konnect/webhook`,
+        successUrl: `${appUrl}/?payment_order=${orderId}`,
+        failUrl: `${appUrl}/?payment_order=${orderId}&payment=failed`,
+        theme: 'light',
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const payment = await paymentResponse.json() as { payUrl?: string; paymentRef?: string; error?: string };
+    if (!paymentResponse.ok || !payment.payUrl || !payment.paymentRef) {
+      res.status(502).json({ error: 'Konnect could not start checkout. Try again later.' });
+      return;
+    }
+    await updateOrderPayment(orderId, payment.paymentRef);
+    res.json({ orderId, payUrl: payment.payUrl });
+  }));
+
+  app.get('/api/payments/konnect/webhook', asyncRoute(async (req, res) => {
+    const paymentRef = String(req.query.payment_ref || '');
+    const apiKey = process.env.KONNECT_API_KEY;
+    if (!paymentRef || !apiKey) { res.status(400).send('Invalid payment reference'); return; }
+    const apiBase = process.env.KONNECT_ENV === 'production' ? 'https://api.konnect.network/api/v2' : 'https://api.sandbox.konnect.network/api/v2';
+    const verify = await fetch(`${apiBase}/payments/${encodeURIComponent(paymentRef)}`, { headers: { 'x-api-key': apiKey }, signal: AbortSignal.timeout(10000) });
+    if (!verify.ok) { res.status(502).send('Could not verify payment'); return; }
+    const result = await verify.json() as { payment?: { status?: string; reachedAmount?: number; amount?: number; token?: string } };
+    const payment = result.payment;
+    if (!payment) { res.status(404).send('Payment not found'); return; }
+    const status = payment.status === 'completed' && payment.token === 'TND' && Number(payment.reachedAmount) >= Number(payment.amount) ? 'paid' : payment.status === 'pending' ? 'payment_pending' : 'payment_failed';
+    await updateOrderStatusByPaymentRef(paymentRef, status);
+    res.status(200).send('OK');
+  }));
+
+  app.get('/api/orders/:id', requireAuthenticatedUser, asyncRoute(async (req, res) => {
+    const order = await getOrderById(req.params.id, Number(res.locals.authenticatedUser.id));
+    if (!order) { res.status(404).json({ error: 'Order not found' }); return; }
+    const apiKey = process.env.KONNECT_API_KEY;
+    if (order.payment_ref && apiKey) {
+      const apiBase = process.env.KONNECT_ENV === 'production' ? 'https://api.konnect.network/api/v2' : 'https://api.sandbox.konnect.network/api/v2';
+      const verify = await fetch(`${apiBase}/payments/${encodeURIComponent(order.payment_ref)}`, { headers: { 'x-api-key': apiKey }, signal: AbortSignal.timeout(10000) });
+      if (verify.ok) {
+        const result = await verify.json() as { payment?: { status?: string; reachedAmount?: number; amount?: number; token?: string } };
+        const payment = result.payment;
+        if (payment) {
+          const status = payment.status === 'completed' && payment.token === 'TND' && Number(payment.reachedAmount) >= Number(payment.amount) ? 'paid' : payment.status === 'pending' ? 'payment_pending' : 'payment_failed';
+          await updateOrderStatusByPaymentRef(order.payment_ref, status);
+          order.status = status;
+        }
+      }
+    }
+    res.json({ order });
+  }));
 
   // === API ENDPOINTS ===
 
@@ -306,7 +430,15 @@ async function startServer() {
 
   // 1.6 User registration
   app.post('/api/users/register', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
-    const { name, email, phone, password } = req.body;
+    const { name, email, phone, password, captchaToken } = req.body;
+    if (!process.env.TURNSTILE_SECRET_KEY) {
+      res.status(503).json({ error: 'CAPTCHA verification is not configured.' });
+      return;
+    }
+    if (!await validateTurnstileToken(captchaToken, req.ip)) {
+      res.status(400).json({ error: 'CAPTCHA verification failed. Please retry.' });
+      return;
+    }
 
     if (!name || typeof password !== 'string' || (!email && !phone)) {
       res.status(400).json({ error: 'Name, password, and either email or phone are required' });
@@ -346,7 +478,15 @@ async function startServer() {
 
   // 1.7 User login
   app.post('/api/users/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
-    const { email, phone, password } = req.body;
+    const { email, phone, password, captchaToken } = req.body;
+    if (!process.env.TURNSTILE_SECRET_KEY) {
+      res.status(503).json({ error: 'CAPTCHA verification is not configured.' });
+      return;
+    }
+    if (!await validateTurnstileToken(captchaToken, req.ip)) {
+      res.status(400).json({ error: 'CAPTCHA verification failed. Please retry.' });
+      return;
+    }
 
     if (typeof password !== 'string' || (!email && !phone)) {
       res.status(400).json({ error: 'Password and either email or phone are required' });

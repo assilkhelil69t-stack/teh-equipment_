@@ -18,7 +18,7 @@ const ProductCard = memo(function ProductCard({ product, onViewDetails, onBuyIte
 
   return (
     <div className="bg-white rounded-3xl overflow-hidden shadow-lg hover:shadow-2xl transition-all duration-300 group border border-stone-100 flex flex-col h-full">
-      {/* Product image with gradient overlay */}
+      {/* Product image */}
       <div className="relative aspect-square bg-gradient-to-br from-stone-50 via-stone-100 to-stone-200 overflow-hidden">
         <div className="absolute inset-0 bg-gradient-to-t from-black/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
         <div className="absolute inset-0 flex items-center justify-center">

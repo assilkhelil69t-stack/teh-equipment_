@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import TurnstileWidget from './TurnstileWidget';
 import { ShieldCheck, Mail, Lock, User, UserCheck, AlertCircle, ArrowRight, Globe, CheckSquare, Square, RefreshCw, Smartphone, MapPin, PhoneCall, CheckCircle2 } from 'lucide-react';
 import { AppUser } from '../types';
 import { useLanguage } from '../LanguageContext';
@@ -27,9 +28,8 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
   const [birthday, setBirthday] = useState('');
   const [acceptTerms, setAcceptTerms] = useState(false);
 
-  // ReCAPTCHA states
-  const [recaptchaChecked, setRecaptchaChecked] = useState(false);
-  const [recaptchaLoading, setRecaptchaLoading] = useState(false);
+  const [captchaToken, setCaptchaToken] = useState('');
+  const [captchaWidgetKey, setCaptchaWidgetKey] = useState(0);
 
   // Email verification simulation states
   const [verificationStep, setVerificationStep] = useState(false);
@@ -40,38 +40,13 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
 
   const [error, setError] = useState<string | null>(null);
 
-  // Only member is left in standard prefilled client options as requested
-  const defaultMember = { email: 'member@teh.com', password: 'member' };
-
-  // Sync / initialize pre-configured users in localStorage
-  useEffect(() => {
-    const existingUsers = localStorage.getItem('teh_auth_users');
-    if (!existingUsers) {
-      const initialUsers = [
-        { ...defaultMember, name: 'Demo Member', role: 'member' }
-      ];
-      localStorage.setItem('teh_auth_users', JSON.stringify(initialUsers));
-    }
-  }, []);
-
-  // Handle reCAPTCHA click with simulation
-  const handleRecaptchaClick = () => {
-    if (recaptchaChecked || recaptchaLoading) return;
-    setRecaptchaLoading(true);
-    setTimeout(() => {
-      setRecaptchaLoading(false);
-      setRecaptchaChecked(true);
-      setError(null);
-    }, 1000);
-  };
 
   const handlePreVerificationCheck = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    // Initial validations
-    if (!recaptchaChecked) {
-      setError(t('pleaseCompleteRecaptcha'));
+    if (!captchaToken) {
+      setError('Complete the CAPTCHA challenge before continuing.');
       return;
     }
 
@@ -88,7 +63,8 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
           body: JSON.stringify({
             email: signupMethod === 'email' ? email.trim() : undefined,
             phone: signupMethod === 'phone' ? phone.trim() : undefined,
-            password
+            password,
+            captchaToken
           })
         });
 
@@ -132,30 +108,19 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
             name: combinedFullName,
             email: signupMethod === 'email' ? email.trim() : undefined,
             phone: signupMethod === 'phone' ? phone.trim() : undefined,
-            password
+            password,
+            captchaToken
           })
         });
 
         const data = await response.json();
 
         if (response.ok) {
-          // Auto-login after registration
-          const loginResponse = await fetch('/api/users/login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email: signupMethod === 'email' ? email.trim() : undefined,
-              phone: signupMethod === 'phone' ? phone.trim() : undefined,
-              password
-            })
-          });
-
-          const loginData = await loginResponse.json();
-          if (loginResponse.ok) {
-            onAuthSuccess(loginData.user);
-          } else {
-            setError(t('registrationSuccessfulButLoginFailed'));
-          }
+          setIsLogin(true);
+          setCaptchaToken('');
+          setCaptchaWidgetKey(key => key + 1);
+          setPassword('');
+          setError('Registration complete. Sign in with a fresh CAPTCHA challenge.');
         } else {
           setError(data.error || t('registrationFailed'));
         }
@@ -194,22 +159,6 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
     } else {
       setVerificationError(t('verificationPinInvalid'));
     }
-  };
-
-  const fillQuickAuth = () => {
-    setEmail(defaultMember.email);
-    setPassword(defaultMember.password);
-    setIsLogin(true);
-    setError(null);
-    setRecaptchaChecked(true); // fast bypass for fluid testing
-
-    // Instantly log in using demo member coordinates for fast lane evaluation
-    const authenticatedUser: AppUser = {
-      email: defaultMember.email,
-      name: 'Standard Member Account',
-      role: 'member'
-    };
-    onAuthSuccess(authenticatedUser);
   };
 
   return (
@@ -508,36 +457,12 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
                     </div>
                   )}
 
-                  {/* Google reCAPTCHA Simulator Box */}
-                  <div className="p-3 bg-stone-50 rounded-xl border border-stone-200 flex items-center justify-between shadow-xs mt-3 select-none">
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={handleRecaptchaClick}
-                        className={`w-6 h-6 rounded border transition-all flex items-center justify-center ${
-                          recaptchaChecked 
-                            ? 'bg-emerald-600 border-emerald-600 text-white' 
-                            : 'border-stone-350 bg-white hover:border-[#E51E25]/50'
-                        }`}
-                      >
-                        {recaptchaLoading ? (
-                          <RefreshCw className="w-3.5 h-3.5 text-[#E51E25] animate-spin" />
-                        ) : recaptchaChecked ? (
-                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 13l4 4L19 7" />
-                          </svg>
-                        ) : null}
-                      </button>
-                      <span className="text-[11px] font-sans font-medium text-stone-600">
-                        {t('imNotARobot')}
-                      </span>
-                    </div>
-                    <div className="flex flex-col items-center">
-                      <svg className="w-6 h-6 text-blue-500 opacity-90 animate-pulse" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 17h-2v-2h2v2zm2.07-7.75l-.9.92C13.45 12.9 13 13.5 13 15h-2v-.5c0-1.1.45-2.1 1.17-2.83l1.24-1.26c.37-.36.59-.86.59-1.41 0-1.1-.9-2-2-2s-2 .9-2 2H7c0-2.76 2.24-5 5-5s5 2.24 5 5c0 1.04-.42 1.99-1.07 2.75z"/>
-                      </svg>
-                      <span className="text-[7px] text-stone-400 tracking-tighter uppercase font-mono mt-0.5">reCAPTCHA</span>
-                    </div>
+                  <div className="mt-3 rounded-xl border border-stone-200 bg-stone-50 p-3">
+                    <TurnstileWidget
+                      key={captchaWidgetKey}
+                      onVerify={(token) => { setCaptchaToken(token); setError(null); }}
+                      onExpire={() => { setCaptchaToken(''); setCaptchaWidgetKey(key => key + 1); }}
+                    />
                   </div>
                    <button
                     type="submit"
