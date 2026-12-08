@@ -173,20 +173,6 @@ function getGeminiClient(): GoogleGenAI {
   return aiInstance;
 }
 
-async function validateTurnstileToken(token: unknown, remoteIp?: string): Promise<boolean> {
-  const secret = process.env.TURNSTILE_SECRET_KEY;
-  if (!secret || typeof token !== 'string' || token.length === 0 || token.length > 2048) return false;
-  const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ secret, response: token, ...(remoteIp ? { remoteip: remoteIp } : {}) }),
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!response.ok) return false;
-  const result = await response.json() as { success?: boolean };
-  return result.success === true;
-}
-
 async function startServer() {
   await initializeDatabase();
   const configuredSessionSecret = process.env.SESSION_SECRET;
@@ -198,9 +184,6 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '10mb' }));
-  app.get('/api/public-config', (_req: Request, res: Response) => {
-    res.json({ turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || '' });
-  });
 
   app.post('/api/payments/konnect/checkout', requireAuthenticatedUser, rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
     const apiKey = process.env.KONNECT_API_KEY;
@@ -430,15 +413,7 @@ async function startServer() {
 
   // 1.6 User registration
   app.post('/api/users/register', rateLimit({ windowMs: 60 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
-    const { name, email, phone, password, captchaToken } = req.body;
-    if (!process.env.TURNSTILE_SECRET_KEY) {
-      res.status(503).json({ error: 'CAPTCHA verification is not configured.' });
-      return;
-    }
-    if (!await validateTurnstileToken(captchaToken, req.ip)) {
-      res.status(400).json({ error: 'CAPTCHA verification failed. Please retry.' });
-      return;
-    }
+    const { name, email, phone, password } = req.body;
 
     if (!name || typeof password !== 'string' || (!email && !phone)) {
       res.status(400).json({ error: 'Name, password, and either email or phone are required' });
@@ -478,15 +453,7 @@ async function startServer() {
 
   // 1.7 User login
   app.post('/api/users/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
-    const { email, phone, password, captchaToken } = req.body;
-    if (!process.env.TURNSTILE_SECRET_KEY) {
-      res.status(503).json({ error: 'CAPTCHA verification is not configured.' });
-      return;
-    }
-    if (!await validateTurnstileToken(captchaToken, req.ip)) {
-      res.status(400).json({ error: 'CAPTCHA verification failed. Please retry.' });
-      return;
-    }
+    const { email, phone, password } = req.body;
 
     if (typeof password !== 'string' || (!email && !phone)) {
       res.status(400).json({ error: 'Password and either email or phone are required' });

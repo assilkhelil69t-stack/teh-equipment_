@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import TurnstileWidget from './TurnstileWidget';
 import { ShieldCheck, Mail, Lock, User, UserCheck, AlertCircle, ArrowRight, Globe, CheckSquare, Square, RefreshCw, Smartphone, MapPin, PhoneCall, CheckCircle2 } from 'lucide-react';
 import { AppUser } from '../types';
 import { useLanguage } from '../LanguageContext';
@@ -28,9 +27,6 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
   const [birthday, setBirthday] = useState('');
   const [acceptTerms, setAcceptTerms] = useState(false);
 
-  const [captchaToken, setCaptchaToken] = useState('');
-  const [captchaWidgetKey, setCaptchaWidgetKey] = useState(0);
-
   // Email verification simulation states
   const [verificationStep, setVerificationStep] = useState(false);
   const [generatedPin, setGeneratedPin] = useState('');
@@ -45,11 +41,6 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
     e.preventDefault();
     setError(null);
 
-    if (!captchaToken) {
-      setError('Complete the CAPTCHA challenge before continuing.');
-      return;
-    }
-
     if (isLogin) {
       if (!email.trim() || !password) {
         setError(t('supplyEmailAndPassword'));
@@ -63,8 +54,7 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
           body: JSON.stringify({
             email: signupMethod === 'email' ? email.trim() : undefined,
             phone: signupMethod === 'phone' ? phone.trim() : undefined,
-            password,
-            captchaToken
+            password
           })
         });
 
@@ -108,8 +98,7 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
             name: combinedFullName,
             email: signupMethod === 'email' ? email.trim() : undefined,
             phone: signupMethod === 'phone' ? phone.trim() : undefined,
-            password,
-            captchaToken
+            password
           })
         });
 
@@ -117,10 +106,8 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
 
         if (response.ok) {
           setIsLogin(true);
-          setCaptchaToken('');
-          setCaptchaWidgetKey(key => key + 1);
           setPassword('');
-          setError('Registration complete. Sign in with a fresh CAPTCHA challenge.');
+          setError('Registration complete. Sign in with your credentials.');
         } else {
           setError(data.error || t('registrationFailed'));
         }
@@ -457,17 +444,6 @@ export default function AuthGate({ onAuthSuccess }: AuthGateProps) {
                     </div>
                   )}
 
-                  <div className="mt-3 rounded-xl border border-stone-200 bg-stone-50 p-3">
-                    <TurnstileWidget
-                      key={captchaWidgetKey}
-                      onVerify={(token) => { setCaptchaToken(token); setError(null); }}
-                      onExpire={() => setCaptchaToken('')}
-                      onError={() => {
-                        setCaptchaToken('');
-                        setError('CAPTCHA failed to load. Check the allowed hostname and try again.');
-                      }}
-                    />
-                  </div>
                    <button
                     type="submit"
                     className="w-full bg-stone-900 hover:bg-[#E51E25] text-white text-[11px] font-bold font-mono tracking-widest uppercase py-4 rounded-xl transition-all flex items-center justify-center gap-2 mt-4 shadow-lg border border-transparent hover:border-[#E51E25]/20"

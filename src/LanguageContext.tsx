@@ -214,7 +214,6 @@ const translations = {
     shipsIn24Hours: "Ships in 24 hours. Under 3-Year Sovereign B2B Warranty coverage.",
     
     // AuthGate
-    pleaseCompleteRecaptcha: "Please complete the reCAPTCHA 'I'm not a robot' check.",
     supplyEmailAndPassword: "Please supply both your email coordinates and gate passkey.",
     populateRequiredFields: "Please populate all required fields (First Name, Last Name, {contactLabel}, Password).",
     acceptSecurityConditions: "You must accept the security conditions and warrantee terms to continue.",
@@ -544,7 +543,6 @@ const translations = {
     shipsIn24Hours: "Expédition sous 24h. Couvert par la garantie souveraine B2B de 3 ans.",
     
     // AuthGate
-    pleaseCompleteRecaptcha: "Veuillez valider la vérification reCAPTCHA 'Je ne suis pas un robot'.",
     supplyEmailAndPassword: "Veuillez renseigner votre e-mail et votre mot de passe d'accès.",
     populateRequiredFields: "Veuillez renseigner tous les champs requis (Prénom, Nom, {contactLabel}, Mot de passe).",
     acceptSecurityConditions: "Vous devez accepter les conditions générales de sécurité et d'engagement de garantie.",
